@@ -26,6 +26,8 @@ pub const Options = struct {
     cas_image_path: []const u8,
     firmware_path: ?[]const u8,
     format_cas_image: bool = false,
+    /// Appended to the kernel command line; each argument starts with a space.
+    extra_kernel_args: []const u8 = "",
     memory_mib: u64 = 512,
     cpu_count: u32 = 2,
     start_timeout_ms: u32 = 30_000,
@@ -63,7 +65,7 @@ pub const Machine = struct {
         defer allocator.free(cas_device);
         const runtime_drive = try driveArg(allocator, "runtimes", options.runtime_image_path, true, .writeback, .threads);
         defer allocator.free(runtime_drive);
-        const kernel_append = try kernelAppendArg(allocator, options.target_arch, options.format_cas_image);
+        const kernel_append = try kernelAppendArg(allocator, options.target_arch, options.format_cas_image, options.extra_kernel_args);
         defer allocator.free(kernel_append);
 
         var argv: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -385,17 +387,18 @@ fn randomGuestCid(io: std.Io) !u32 {
     return 3 + random % (std.math.maxInt(u32) - 3);
 }
 
-fn kernelAppendArg(allocator: std.mem.Allocator, target_arch: []const u8, format_cas_image: bool) ![]u8 {
+fn kernelAppendArg(allocator: std.mem.Allocator, target_arch: []const u8, format_cas_image: bool, extra_kernel_args: []const u8) ![]u8 {
     const console, const cas_device = if (std.mem.eql(u8, target_arch, "aarch64"))
         .{ "ttyAMA0", "/dev/vdb" }
     else if (std.mem.eql(u8, target_arch, "x86_64"))
         .{ "ttyS0", "/dev/vda" }
     else
         return error.UnsupportedHost;
-    return std.fmt.allocPrint(allocator, "init=/init console={s} panic=-1 actiond.cas_device={s}{s}", .{
+    return std.fmt.allocPrint(allocator, "init=/init console={s} panic=-1 actiond.cas_device={s}{s}{s}", .{
         console,
         cas_device,
         if (format_cas_image) " actiond.format_cas=1" else "",
+        extra_kernel_args,
     });
 }
 
@@ -505,19 +508,28 @@ test "driveArg uses buffered I/O for a read-only memfd" {
 }
 
 test "kernelAppendArg selects the x86 console and CAS block device" {
-    const argument = try kernelAppendArg(std.testing.allocator, "x86_64", true);
+    const argument = try kernelAppendArg(std.testing.allocator, "x86_64", true, " actiond.scheduler=1");
     defer std.testing.allocator.free(argument);
     try std.testing.expectEqualStrings(
-        "init=/init console=ttyS0 panic=-1 actiond.cas_device=/dev/vda actiond.format_cas=1",
+        "init=/init console=ttyS0 panic=-1 actiond.cas_device=/dev/vda actiond.format_cas=1 actiond.scheduler=1",
         argument,
     );
 }
 
 test "kernelAppendArg selects the aarch64 console" {
-    const argument = try kernelAppendArg(std.testing.allocator, "aarch64", false);
+    const argument = try kernelAppendArg(std.testing.allocator, "aarch64", false, "");
     defer std.testing.allocator.free(argument);
     try std.testing.expectEqualStrings(
         "init=/init console=ttyAMA0 panic=-1 actiond.cas_device=/dev/vdb",
+        argument,
+    );
+}
+
+test "kernelAppendArg appends extra kernel arguments" {
+    const argument = try kernelAppendArg(std.testing.allocator, "aarch64", true, " actiond.default_libc=glibc2.35");
+    defer std.testing.allocator.free(argument);
+    try std.testing.expectEqualStrings(
+        "init=/init console=ttyAMA0 panic=-1 actiond.cas_device=/dev/vdb actiond.format_cas=1 actiond.default_libc=glibc2.35",
         argument,
     );
 }

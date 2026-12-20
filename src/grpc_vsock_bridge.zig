@@ -10,7 +10,7 @@ const pump_buffer_len = 64 * 1024;
 const bridge_log_min_bytes = 64 * 1024;
 const bridge_log_min_ns = 10 * std.time.ns_per_ms;
 
-const PumpStats = struct {
+pub const PumpStats = struct {
     bytes: u64 = 0,
     read_calls: u64 = 0,
     write_calls: u64 = 0,
@@ -26,7 +26,7 @@ pub fn serve(
     if (comptime @import("builtin").os.tag != .macos and @import("builtin").os.tag != .linux) return error.UnsupportedHost;
 
     const address = try parseListenAddress(listen);
-    var listener = try address.listen(io, .{ .reuse_address = true });
+    var listener = try listenExclusive(io, address);
     defer listener.deinit(io);
 
     var connections: std.Io.Group = .init;
@@ -70,26 +70,35 @@ fn connectionTask(io: std.Io, machine: anytype, client_fd: std.posix.fd_t) void 
 
     var client_to_guest_stats: PumpStats = .{};
     var guest_to_client_stats: PumpStats = .{};
-    var pumps: std.Io.Group = .init;
-    defer pumps.cancel(io);
-
-    pumps.concurrent(io, pumpAndShutdown, .{ io, client_fd, guest_fd, &client_to_guest_stats }) catch |err| {
-        std.log.err("raw gRPC bridge client-to-guest task failed: {s}", .{@errorName(err)});
-        return;
-    };
-    pumps.concurrent(io, pumpAndShutdown, .{ io, guest_fd, client_fd, &guest_to_client_stats }) catch |err| {
-        shutdownSend(guest_fd);
-        std.log.err("raw gRPC bridge guest-to-client task failed: {s}", .{@errorName(err)});
-        return;
-    };
-
-    pumps.await(io) catch |err| {
+    pipe(io, client_fd, guest_fd, &client_to_guest_stats, &guest_to_client_stats) catch |err| {
         if (err != error.Canceled) {
-            std.log.err("raw gRPC bridge pump wait failed: {s}", .{@errorName(err)});
+            std.log.err("raw gRPC bridge pump failed: {s}", .{@errorName(err)});
         }
         return;
     };
     logConnectionTiming(started, io, client_to_guest_stats, guest_to_client_stats);
+}
+
+/// Copies bytes both ways between two connected stream fds until both
+/// directions end. EOF (or an error) reading one side half-closes the other
+/// side with `shutdown(SHUT_WR)`, so half-close propagates end to end. Does not
+/// close either fd. Shared by the gRPC bridge and the upstream tunnel.
+pub fn pipe(
+    io: std.Io,
+    a_fd: std.posix.fd_t,
+    b_fd: std.posix.fd_t,
+    a_to_b: *PumpStats,
+    b_to_a: *PumpStats,
+) !void {
+    var pumps: std.Io.Group = .init;
+    defer pumps.cancel(io);
+
+    try pumps.concurrent(io, pumpAndShutdown, .{ io, a_fd, b_fd, a_to_b });
+    pumps.concurrent(io, pumpAndShutdown, .{ io, b_fd, a_fd, b_to_a }) catch |err| {
+        shutdownSend(b_fd);
+        return err;
+    };
+    try pumps.await(io);
 }
 
 fn pumpAndShutdown(io: std.Io, src_fd: std.posix.fd_t, dst_fd: std.posix.fd_t, stats: *PumpStats) !void {
@@ -178,12 +187,60 @@ fn setTcpNoDelay(fd: std.posix.fd_t) !void {
     );
 }
 
+/// Listens on `address` unless another process already listens there.
+///
+/// std's `reuse_address` sets SO_REUSEPORT as well as SO_REUSEADDR, so two
+/// daemons started on the same port both bind and split the clients' connections
+/// between them without an error. A bind without it fails while the old daemon's
+/// connections sit in TIME_WAIT, though, so a refused bind is retried with
+/// `reuse_address` only when nothing accepts a connection on the address.
+pub fn listenExclusive(io: std.Io, address: std.Io.net.IpAddress) !std.Io.net.Server {
+    if (address.listen(io, .{})) |server| {
+        return server;
+    } else |err| {
+        if (err != error.AddressInUse) return err;
+    }
+    if (acceptsConnections(io, address)) return error.AddressInUse;
+    return address.listen(io, .{ .reuse_address = true });
+}
+
+fn acceptsConnections(io: std.Io, address: std.Io.net.IpAddress) bool {
+    const target: std.Io.net.IpAddress = switch (address) {
+        .ip4 => |ip4| if (std.mem.allEqual(u8, &ip4.bytes, 0)) .{ .ip4 = .loopback(ip4.port) } else address,
+        .ip6 => |ip6| if (std.mem.allEqual(u8, &ip6.bytes, 0)) .{ .ip6 = .loopback(ip6.port) } else address,
+    };
+    const stream = target.connect(io, .{ .mode = .stream }) catch return false;
+    stream.close(io);
+    return true;
+}
+
 fn parseListenAddress(listen: []const u8) !std.Io.net.IpAddress {
     return std.Io.net.IpAddress.parseLiteral(listen) catch return error.InvalidListenAddress;
 }
 
 fn sleepMilliseconds(io: std.Io, milliseconds: u32) void {
     io.sleep(.fromMilliseconds(milliseconds), .awake) catch {};
+}
+
+test "listenExclusive refuses a port another listener holds and rebinds after it closes" {
+    const io = std.testing.io;
+    var first = try listenExclusive(io, try parseListenAddress("127.0.0.1:0"));
+    const port = first.socket.address.getPort();
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(port) };
+
+    const stream = try address.connect(io, .{ .mode = .stream });
+    var accepted = try first.accept(io);
+
+    try std.testing.expectError(error.AddressInUse, listenExclusive(io, address));
+    try std.testing.expectError(error.AddressInUse, listenExclusive(io, .{ .ip4 = .unspecified(port) }));
+
+    // Closing the accepting side first leaves its end of the connection in
+    // TIME_WAIT, which a restarted daemon must still be able to bind past.
+    accepted.close(io);
+    first.deinit(io);
+    stream.close(io);
+    var second = try listenExclusive(io, address);
+    second.deinit(io);
 }
 
 test "parseListenAddress accepts IPv4 host and port" {

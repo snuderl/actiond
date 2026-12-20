@@ -1,0 +1,10 @@
+load("@rules_zig//zig:defs.bzl", "zig_binary")
+
+# Manual smoke test of the upstream gRPC client against a real REAPI server
+# over TLS. Needs credentials and network, so it is a binary, not a test.
+#   bazel build //tools/upstream_smoke && tools/upstream_smoke/run.sh [--execute]
+zig_binary(
+    name = "upstream_smoke",
+    main = "main.zig",
+    deps = ["//src:actiond"],
+)

@@ -5,19 +5,25 @@ const bytestream_service = @import("bytestream_service.zig");
 const action_cache = @import("action_cache.zig");
 const action_cache_service = @import("action_cache_service.zig");
 const action_executor = @import("action_executor.zig");
+const blob_fetch = @import("blob_fetch.zig");
 const cache_service = @import("cache_service.zig");
 const capabilities_service = @import("capabilities_service.zig");
 const cas = @import("cas.zig");
 const execution_service = @import("execution_service.zig");
+const grpc_call = @import("grpc_call.zig");
 const grpc_record = @import("grpc_record.zig");
+const input_prefetch = @import("input_prefetch.zig");
 const protobuf = @import("protobuf_wire.zig");
 const reapi = @import("reapi.zig");
+const scheduler = @import("scheduler.zig");
 const staged_cas_index = @import("staged_cas_index.zig");
 const tree_service = @import("tree_service.zig");
+const upstream = @import("upstream.zig");
 
 pub const Error = error{
     ExtraGrpcMessage,
     MissingGrpcMessage,
+    MissingResponseWriter,
     UnsupportedMethod,
 };
 
@@ -31,6 +37,7 @@ pub const bytestream_read = "/google.bytestream.ByteStream/Read";
 pub const bytestream_write = "/google.bytestream.ByteStream/Write";
 pub const capabilities_get = "/build.bazel.remote.execution.v2.Capabilities/GetCapabilities";
 pub const execution_execute = "/build.bazel.remote.execution.v2.Execution/Execute";
+pub const execution_wait_execution = "/build.bazel.remote.execution.v2.Execution/WaitExecution";
 
 pub const Server = struct {
     store: cas.Store,
@@ -38,6 +45,14 @@ pub const Server = struct {
     cas_presence_index: ?*staged_cas_index.Index = null,
     work_root: ?std.Io.Dir = null,
     execution_options: action_executor.ExecuteOptions = .{},
+    /// Hybrid execution (tasks 1.7 and 3.2). Null keeps everything local.
+    upstream: ?*upstream.Upstream = null,
+    scheduler: ?*scheduler.Scheduler = null,
+    /// Copies upstream blobs into `store` for the CAS read-through paths
+    /// (hybrid task 2.3). Used only when `upstream` is set.
+    blob_fetcher: ?*blob_fetch.Fetcher = null,
+    /// Subtrees known to be local, for input pre-fetch (hybrid task 2.5).
+    input_memo: ?*input_prefetch.Memo = null,
 
     pub fn init(store: cas.Store) Server {
         return .{ .store = store };
@@ -47,10 +62,10 @@ pub const Server = struct {
         self: Server,
         io: std.Io,
         allocator: std.mem.Allocator,
-        method: []const u8,
-        request_record: []const u8,
+        call: grpc_call.Call,
     ) ![]u8 {
-        const payload = try singlePayload(request_record);
+        const method = call.method;
+        const payload = try singlePayload(call.body);
 
         if (std.mem.eql(u8, method, capabilities_get)) {
             var reader = protobuf.Reader.init(payload);
@@ -62,11 +77,12 @@ pub const Server = struct {
             var reader = protobuf.Reader.init(payload);
             var request = try reapi.FindMissingBlobsRequest.decodeOwned(allocator, &reader);
             defer request.deinit(allocator);
-            var response = try cache_service.findMissingBlobsWithIndex(
+            var response = try cache_service.findMissingBlobsUnion(
                 io,
                 allocator,
                 self.store,
                 self.cas_presence_index,
+                self.readThrough(call, request.instance_name),
                 request,
             );
             defer response.deinit(allocator);
@@ -92,7 +108,7 @@ pub const Server = struct {
             var reader = protobuf.Reader.init(payload);
             var request = try reapi.BatchReadBlobsRequest.decodeOwned(allocator, &reader);
             defer request.deinit(allocator);
-            var result = try cache_service.batchReadBlobs(io, allocator, self.store, request);
+            var result = try cache_service.batchReadBlobsUnion(io, allocator, self.store, self.readThrough(call, request.instance_name), request);
             defer result.deinit(allocator);
             return try encodeResponse(allocator, result.response);
         }
@@ -101,8 +117,11 @@ pub const Server = struct {
             const result_store = self.action_cache_store orelse return error.UnsupportedMethod;
             var reader = protobuf.Reader.init(payload);
             const request = try reapi.GetActionResultRequest.decode(&reader);
-            var entry = try action_cache_service.getActionResult(io, allocator, result_store, request);
+            const origin = self.upstreamOrigin(call, request.instance_name);
+            var entry = try action_cache_service.getActionResultUnion(io, allocator, result_store, origin, request);
             defer entry.deinit(allocator);
+            // Entries may come from the upstream: relay their bytes as stored.
+            if (origin != null) return try grpc_record.encodeAlloc(allocator, .{ .payload = entry.bytes });
             return try encodeResponse(allocator, entry.result);
         }
 
@@ -118,45 +137,44 @@ pub const Server = struct {
         return error.UnsupportedMethod;
     }
 
+    /// Where `call` reads through to, or null without an upstream, in which
+    /// case every handler serves local state only.
+    fn upstreamOrigin(self: Server, call: grpc_call.Call, instance_name: []const u8) ?blob_fetch.Origin {
+        const up = self.upstream orelse return null;
+        return .{ .upstream = up, .ctx = call.ctx, .instance_name = instance_name, .cancellation = call.cancellation };
+    }
+
+    /// `upstreamOrigin` plus the fetcher, for paths that copy upstream blobs
+    /// into the local CAS.
+    fn readThrough(self: Server, call: grpc_call.Call, instance_name: []const u8) ?blob_fetch.ReadThrough {
+        const fetcher = self.blob_fetcher orelse return null;
+        const origin = self.upstreamOrigin(call, instance_name) orelse return null;
+        return .{ .fetcher = fetcher, .origin = origin };
+    }
+
     pub fn handleServerStreamingResponse(
         self: Server,
         io: std.Io,
         allocator: std.mem.Allocator,
-        method: []const u8,
-        request_record: []const u8,
-        writer: body_sink.Writer,
+        call: grpc_call.Call,
     ) !void {
-        return self.handleServerStreamingResponseWithCancellation(
-            io,
-            allocator,
-            method,
-            request_record,
-            writer,
-            null,
-        );
-    }
-
-    pub fn handleServerStreamingResponseWithCancellation(
-        self: Server,
-        io: std.Io,
-        allocator: std.mem.Allocator,
-        method: []const u8,
-        request_record: []const u8,
-        writer: body_sink.Writer,
-        cancellation: ?*const std.atomic.Value(bool),
-    ) !void {
+        const method = call.method;
+        const request_record = call.body;
+        const writer = call.writer orelse return error.MissingResponseWriter;
+        const cancellation = call.cancellation;
         if (std.mem.eql(u8, method, bytestream_read)) {
             const payload = try singlePayload(request_record);
             var reader = protobuf.Reader.init(payload);
             const request = try bytestream.ReadRequest.decode(&reader);
-            return try bytestream_service.writeReadGrpcRecords(io, allocator, self.store, request, writer);
+            // The instance name is taken from the resource name.
+            return try bytestream_service.writeReadGrpcRecordsReadThrough(io, allocator, self.store, self.readThrough(call, ""), request, writer);
         }
 
         if (std.mem.eql(u8, method, cas_get_tree)) {
             const payload = try singlePayload(request_record);
             var reader = protobuf.Reader.init(payload);
             const request = try reapi.GetTreeRequest.decode(&reader);
-            return try tree_service.writeGetTreeGrpcRecords(io, allocator, self.store, request, writer);
+            return try tree_service.writeGetTreeGrpcRecordsReadThrough(io, allocator, self.store, self.readThrough(call, request.instance_name), request, writer);
         }
 
         if (std.mem.eql(u8, method, execution_execute)) {
@@ -164,21 +182,33 @@ pub const Server = struct {
             const work_root = self.work_root orelse return error.UnsupportedMethod;
             var reader = protobuf.Reader.init(payload);
             const request = try reapi.ExecuteRequest.decode(&reader);
-            var options = self.execution_options;
-            if (cancellation) |token| options.cancellation = token;
-            var operation = try execution_service.execute(
+            if (self.scheduler) |execution_scheduler| return try execution_scheduler.execute(io, allocator, call, request);
+            var operation = try execution_service.executeOperation(
                 io,
                 allocator,
-                self.store,
-                self.action_cache_store,
-                work_root,
+                .{
+                    .blob_store = self.store,
+                    .result_store = self.action_cache_store,
+                    .work_root = work_root,
+                    .options = self.execution_options,
+                    .upstream = self.upstream,
+                    .scheduler = self.scheduler,
+                    .blob_fetcher = self.blob_fetcher,
+                    .input_memo = self.input_memo,
+                },
+                call.ctx,
                 request,
-                options,
+                cancellation,
             );
             defer operation.deinit(allocator);
             const response = try encodeResponse(allocator, operation.operation);
             defer allocator.free(response);
             return try writer.writeAll(io, allocator, response);
+        }
+
+        if (std.mem.eql(u8, method, execution_wait_execution)) {
+            const execution_scheduler = self.scheduler orelse return error.UnsupportedMethod;
+            return try execution_scheduler.waitExecution(io, allocator, call, try singlePayload(request_record));
         }
 
         return error.UnsupportedMethod;
@@ -213,6 +243,12 @@ fn putProto(
     return try store.putBytes(io, bytes);
 }
 
+const test_context = grpc_call.RequestContext{};
+
+fn testCall(method: []const u8, body: []const u8, writer: ?body_sink.Writer) grpc_call.Call {
+    return .{ .method = method, .body = body, .ctx = &test_context, .writer = writer };
+}
+
 test "Server dispatches FindMissingBlobs over gRPC records" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -235,8 +271,7 @@ test "Server dispatches FindMissingBlobs over gRPC records" {
     const response_record = try server.handleUnary(
         std.testing.io,
         std.testing.allocator,
-        cas_find_missing_blobs,
-        request,
+        testCall(cas_find_missing_blobs, request, null),
     );
     defer std.testing.allocator.free(response_record);
 
@@ -268,8 +303,7 @@ test "Server dispatches BatchUpdateBlobs and BatchReadBlobs" {
     const update_response_record = try server.handleUnary(
         std.testing.io,
         std.testing.allocator,
-        cas_batch_update_blobs,
-        update_request,
+        testCall(cas_batch_update_blobs, update_request, null),
     );
     defer std.testing.allocator.free(update_response_record);
 
@@ -286,8 +320,7 @@ test "Server dispatches BatchUpdateBlobs and BatchReadBlobs" {
     const read_response_record = try server.handleUnary(
         std.testing.io,
         std.testing.allocator,
-        cas_batch_read_blobs,
-        read_request,
+        testCall(cas_batch_read_blobs, read_request, null),
     );
     defer std.testing.allocator.free(read_response_record);
 
@@ -333,9 +366,7 @@ test "Server dispatches ByteStream Write and Read record streams" {
     try server.handleServerStreamingResponse(
         std.testing.io,
         std.testing.allocator,
-        bytestream_read,
-        read_request,
-        read_list_writer.writer(),
+        testCall(bytestream_read, read_request, read_list_writer.writer()),
     );
     var read_reader = protobuf.Reader.init(try singlePayload(read_response_records.items));
     const read_response = try bytestream.ReadResponse.decode(&read_reader);
@@ -368,9 +399,7 @@ test "Server dispatches GetTree" {
     try server.handleServerStreamingResponse(
         std.testing.io,
         std.testing.allocator,
-        cas_get_tree,
-        request,
-        list_writer.writer(),
+        testCall(cas_get_tree, request, list_writer.writer()),
     );
 
     var records = grpc_record.Iterator.init(response_records.items);
@@ -432,8 +461,7 @@ test "Server dispatches ActionCache update and get" {
     const update_response_record = try server.handleUnary(
         std.testing.io,
         std.testing.allocator,
-        ac_update_action_result,
-        update_request,
+        testCall(ac_update_action_result, update_request, null),
     );
     defer std.testing.allocator.free(update_response_record);
 
@@ -445,8 +473,7 @@ test "Server dispatches ActionCache update and get" {
     const get_response_record = try server.handleUnary(
         std.testing.io,
         std.testing.allocator,
-        ac_get_action_result,
-        get_request,
+        testCall(ac_get_action_result, get_request, null),
     );
     defer std.testing.allocator.free(get_response_record);
 
@@ -474,8 +501,7 @@ test "Server dispatches GetCapabilities" {
     const response_record = try server.handleUnary(
         std.testing.io,
         std.testing.allocator,
-        capabilities_get,
-        request,
+        testCall(capabilities_get, request, null),
     );
     defer std.testing.allocator.free(response_record);
 
@@ -519,9 +545,7 @@ test "Server dispatches cached Execute operation" {
     try server.handleServerStreamingResponse(
         std.testing.io,
         std.testing.allocator,
-        execution_execute,
-        request,
-        list_writer.writer(),
+        testCall(execution_execute, request, list_writer.writer()),
     );
 
     var operation_reader = protobuf.Reader.init(try singlePayload(response_records.items));

@@ -64,16 +64,23 @@ pub const StatusCode = enum(i32) {
 pub const Status = struct {
     code: StatusCode = .ok,
     message: []const u8 = "",
+    /// Encoded only; `decode` leaves this empty and keeps only `error_info`.
+    details: []const Any = &.{},
+    /// Decoded only: the first `google.rpc.ErrorInfo` in `details`. `encode`
+    /// ignores it; put an ErrorInfo in `details` to send one.
+    error_info: ?ErrorInfo = null,
 
     pub fn encode(self: Status, writer: *protobuf.Writer) !void {
         if (self.code != .ok) try writer.writeInt32Field(1, @intFromEnum(self.code));
         if (self.message.len != 0) try writer.writeStringField(2, self.message);
+        for (self.details) |detail| try writer.writeMessageField(3, detail);
     }
 
     pub fn encodedLen(self: Status) usize {
         var len: usize = 0;
         if (self.code != .ok) len += protobuf.int32FieldLen(1, @intFromEnum(self.code));
         if (self.message.len != 0) len += protobuf.stringFieldLen(2, self.message.len);
+        for (self.details) |detail| len += protobuf.messageFieldLen(3, detail.encodedLen());
         return len;
     }
 
@@ -93,6 +100,14 @@ pub const Status = struct {
                     }
                 },
                 2 => out.message = try reader.readString(),
+                3 => {
+                    var nested = try reader.readMessage();
+                    const detail = try Any.decode(&nested);
+                    if (out.error_info == null and std.mem.eql(u8, detail.type_url, error_info_type_url)) {
+                        var info_reader = protobuf.Reader.init(detail.value);
+                        out.error_info = try ErrorInfo.decode(&info_reader);
+                    }
+                },
                 else => try reader.skipField(tag.wire_type),
             }
         }
@@ -1272,6 +1287,144 @@ pub const Any = struct {
     }
 };
 
+pub const precondition_failure_type_url = "type.googleapis.com/google.rpc.PreconditionFailure";
+
+/// `google.rpc.PreconditionFailure`, sent in `Status.details`. REAPI uses
+/// violation type `MISSING` with subject `blobs/<hash>/<size>` for missing CAS
+/// blobs.
+pub const PreconditionFailure = struct {
+    pub const missing = "MISSING";
+
+    pub const Violation = struct {
+        type: []const u8 = "",
+        subject: []const u8 = "",
+        description: []const u8 = "",
+
+        pub fn encode(self: Violation, writer: *protobuf.Writer) !void {
+            if (self.type.len != 0) try writer.writeStringField(1, self.type);
+            if (self.subject.len != 0) try writer.writeStringField(2, self.subject);
+            if (self.description.len != 0) try writer.writeStringField(3, self.description);
+        }
+
+        pub fn encodedLen(self: Violation) usize {
+            var len: usize = 0;
+            if (self.type.len != 0) len += protobuf.stringFieldLen(1, self.type.len);
+            if (self.subject.len != 0) len += protobuf.stringFieldLen(2, self.subject.len);
+            if (self.description.len != 0) len += protobuf.stringFieldLen(3, self.description.len);
+            return len;
+        }
+    };
+
+    violations: []const Violation = &.{},
+
+    pub fn encode(self: PreconditionFailure, writer: *protobuf.Writer) !void {
+        for (self.violations) |violation| try writer.writeMessageField(1, violation);
+    }
+
+    pub fn encodedLen(self: PreconditionFailure) usize {
+        var len: usize = 0;
+        for (self.violations) |violation| len += protobuf.messageFieldLen(1, violation.encodedLen());
+        return len;
+    }
+
+    /// The returned `Any.value` is owned by the caller.
+    pub fn toAny(self: PreconditionFailure, allocator: std.mem.Allocator) !Any {
+        return .{
+            .type_url = precondition_failure_type_url,
+            .value = try encodeAlloc(allocator, self),
+        };
+    }
+};
+
+pub const error_info_type_url = "type.googleapis.com/google.rpc.ErrorInfo";
+
+/// `google.rpc.ErrorInfo`, sent in `Status.details`: a machine-readable
+/// `reason` within a `domain`, plus string metadata.
+pub const ErrorInfo = struct {
+    pub const Entry = struct {
+        key: []const u8,
+        value: []const u8,
+
+        pub fn encode(self: Entry, writer: *protobuf.Writer) !void {
+            if (self.key.len != 0) try writer.writeStringField(1, self.key);
+            if (self.value.len != 0) try writer.writeStringField(2, self.value);
+        }
+
+        pub fn encodedLen(self: Entry) usize {
+            var len: usize = 0;
+            if (self.key.len != 0) len += protobuf.stringFieldLen(1, self.key.len);
+            if (self.value.len != 0) len += protobuf.stringFieldLen(2, self.value.len);
+            return len;
+        }
+    };
+
+    reason: []const u8 = "",
+    domain: []const u8 = "",
+    /// Encoded only; read decoded metadata with `metadataValue`.
+    metadata: []const Entry = &.{},
+    /// Decoded only: the encoded message, which `metadataValue` scans.
+    encoded: []const u8 = "",
+
+    pub fn encode(self: ErrorInfo, writer: *protobuf.Writer) !void {
+        if (self.reason.len != 0) try writer.writeStringField(1, self.reason);
+        if (self.domain.len != 0) try writer.writeStringField(2, self.domain);
+        for (self.metadata) |entry| try writer.writeMessageField(3, entry);
+    }
+
+    pub fn encodedLen(self: ErrorInfo) usize {
+        var len: usize = 0;
+        if (self.reason.len != 0) len += protobuf.stringFieldLen(1, self.reason.len);
+        if (self.domain.len != 0) len += protobuf.stringFieldLen(2, self.domain.len);
+        for (self.metadata) |entry| len += protobuf.messageFieldLen(3, entry.encodedLen());
+        return len;
+    }
+
+    pub fn decode(reader: *protobuf.Reader) !ErrorInfo {
+        var out: ErrorInfo = .{ .encoded = reader.bytes };
+        while (try reader.next()) |tag| {
+            switch (tag.field_number) {
+                1 => out.reason = try reader.readString(),
+                2 => out.domain = try reader.readString(),
+                else => try reader.skipField(tag.wire_type),
+            }
+        }
+        return out;
+    }
+
+    /// The value of metadata `key` in a decoded ErrorInfo; the last entry wins,
+    /// as for a protobuf map.
+    pub fn metadataValue(self: ErrorInfo, key: []const u8) ?[]const u8 {
+        var found: ?[]const u8 = null;
+        var reader = protobuf.Reader.init(self.encoded);
+        while (reader.next() catch return found) |tag| {
+            if (tag.field_number != 3) {
+                reader.skipField(tag.wire_type) catch return found;
+                continue;
+            }
+            var entry = reader.readMessage() catch return found;
+            var entry_key: []const u8 = "";
+            var entry_value: []const u8 = "";
+            while (entry.next() catch return found) |entry_tag| {
+                switch (entry_tag.field_number) {
+                    1 => entry_key = entry.readString() catch return found,
+                    2 => entry_value = entry.readString() catch return found,
+                    else => entry.skipField(entry_tag.wire_type) catch return found,
+                }
+            }
+            if (std.mem.eql(u8, entry_key, key)) found = entry_value;
+        }
+        return found;
+    }
+
+    /// The returned `Any.value` is owned by the caller.
+    pub fn toAny(self: ErrorInfo, allocator: std.mem.Allocator) !Any {
+        return .{
+            .type_url = error_info_type_url,
+            .value = try encodeAlloc(allocator, self),
+        };
+    }
+};
+
 pub const execute_response_type_url = "type.googleapis.com/build.bazel.remote.execution.v2.ExecuteResponse";
 
 pub const ExecuteResponse = struct {
@@ -1892,6 +2045,76 @@ test "Status.decode rejects unrecognized attacker-controlled status codes" {
     var known = protobuf.Reader.init(&.{ 0x08, 0x04 });
     const status = try Status.decode(&known);
     try std.testing.expectEqual(StatusCode.deadline_exceeded, status.code);
+}
+
+test "Status encodes PreconditionFailure details as google.rpc.Status field 3" {
+    const failure = try (PreconditionFailure{
+        .violations = &.{.{ .type = PreconditionFailure.missing, .subject = "s" }},
+    }).toAny(std.testing.allocator);
+    defer std.testing.allocator.free(failure.value);
+    try std.testing.expectEqualStrings(precondition_failure_type_url, failure.type_url);
+    try std.testing.expectEqualSlices(u8, "\x0a\x0c\x0a\x07MISSING\x12\x01s", failure.value);
+
+    const status = Status{ .code = .failed_precondition, .details = &.{failure} };
+    const encoded = try encodeAlloc(std.testing.allocator, status);
+    defer std.testing.allocator.free(encoded);
+    try std.testing.expectEqual(status.encodedLen(), encoded.len);
+
+    var reader = protobuf.Reader.init(encoded);
+    var saw_detail = false;
+    while (try reader.next()) |tag| {
+        switch (tag.field_number) {
+            1 => try std.testing.expectEqual(@as(i32, 9), try reader.readInt32()),
+            3 => {
+                var nested = try reader.readMessage();
+                const detail = try Any.decode(&nested);
+                try std.testing.expectEqualStrings(precondition_failure_type_url, detail.type_url);
+                try std.testing.expectEqualSlices(u8, failure.value, detail.value);
+                saw_detail = true;
+            },
+            else => return error.UnexpectedField,
+        }
+    }
+    try std.testing.expect(saw_detail);
+
+    var decode_reader = protobuf.Reader.init(encoded);
+    const decoded = try Status.decode(&decode_reader);
+    try std.testing.expectEqual(StatusCode.failed_precondition, decoded.code);
+    try std.testing.expectEqual(@as(usize, 0), decoded.details.len);
+    try std.testing.expect(decoded.error_info == null);
+}
+
+test "Status decode exposes the first ErrorInfo detail and its metadata" {
+    const precondition = try (PreconditionFailure{
+        .violations = &.{.{ .type = PreconditionFailure.missing, .subject = "blobs/a/1" }},
+    }).toAny(std.testing.allocator);
+    defer std.testing.allocator.free(precondition.value);
+    const info = try (ErrorInfo{
+        .reason = "REASON",
+        .domain = "example",
+        .metadata = &.{
+            .{ .key = "path", .value = "/usr/bin/gcc" },
+            .{ .key = "errno", .value = "ENOENT" },
+        },
+    }).toAny(std.testing.allocator);
+    defer std.testing.allocator.free(info.value);
+    const later = try (ErrorInfo{ .reason = "LATER" }).toAny(std.testing.allocator);
+    defer std.testing.allocator.free(later.value);
+
+    const status = Status{ .code = .failed_precondition, .message = "m", .details = &.{ precondition, info, later } };
+    const encoded = try encodeAlloc(std.testing.allocator, status);
+    defer std.testing.allocator.free(encoded);
+    try std.testing.expectEqual(status.encodedLen(), encoded.len);
+
+    var reader = protobuf.Reader.init(encoded);
+    const decoded = try Status.decode(&reader);
+    try std.testing.expectEqualStrings("m", decoded.message);
+    const decoded_info = decoded.error_info.?;
+    try std.testing.expectEqualStrings("REASON", decoded_info.reason);
+    try std.testing.expectEqualStrings("example", decoded_info.domain);
+    try std.testing.expectEqualStrings("/usr/bin/gcc", decoded_info.metadataValue("path").?);
+    try std.testing.expectEqualStrings("ENOENT", decoded_info.metadataValue("errno").?);
+    try std.testing.expect(decoded_info.metadataValue("missing") == null);
 }
 
 test "Command decode preserves repeated fields" {

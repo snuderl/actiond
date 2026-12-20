@@ -16,6 +16,12 @@ pub fn serve(
 ) !void {
     if (comptime builtin.os.tag != .windows) return error.UnsupportedHost;
     if (options.actiondfs_stats_path != null) return error.UnsupportedActiondfsStats;
+    // The Windows host has no guest control channel and no Hyper-V socket
+    // variant of the upstream tunnel yet (hybrid task 1.1w).
+    if (options.upstream != null) {
+        std.log.err("--upstream is not supported by windows-actiond yet", .{});
+        return error.UnsupportedUpstream;
+    }
 
     var root_dir = try std.Io.Dir.cwd().createDirPathOpen(io, options.root, .{});
     defer root_dir.close(io);
@@ -44,6 +50,8 @@ pub fn serve(
     defer allocator.free(cas_vhd_path);
     const format_cas_image = try ensureCasVhd(io, cas_vhd_path, options.cas_image_size_mib);
 
+    const extra_kernel_args = try vm_host.guestKernelArgs(allocator, options);
+    defer allocator.free(extra_kernel_args);
     const vm_id_utf8 = windows_hcs.formatGuid(try windows_hcs.randomGuid(io));
     const configuration = try buildConfiguration(
         allocator,
@@ -52,6 +60,7 @@ pub fn serve(
         cas_vhd_path,
         runtime_vhd_path,
         format_cas_image,
+        extra_kernel_args,
         options.memory_mib,
         options.cpus,
     );
@@ -91,6 +100,7 @@ fn buildConfiguration(
     cas_vhd_path: []const u8,
     runtime_vhd_path: []const u8,
     format_cas_image: bool,
+    extra_kernel_args: []const u8,
     memory_mib: u64,
     cpus: u32,
 ) ![]u8 {
@@ -109,7 +119,7 @@ fn buildConfiguration(
         \\    "Chipset": {{"LinuxKernelDirect": {{
         \\      "KernelFilePath": {f},
         \\      "InitRdPath": {f},
-        \\      "KernelCmdLine": "init=/init panic=-1 initcall_blacklist=virtio_vsock_init pci=off nr_cpus={d} brd.rd_nr=0 pmtmr=0 actiond.cas_device=/dev/sda{s}"
+        \\      "KernelCmdLine": "init=/init panic=-1 initcall_blacklist=virtio_vsock_init pci=off nr_cpus={d} brd.rd_nr=0 pmtmr=0 actiond.cas_device=/dev/sda{s}{s}"
         \\    }}}},
         \\    "ComputeTopology": {{
         \\      "Memory": {{"SizeInMB": {d}, "AllowOvercommit": true}},
@@ -135,6 +145,7 @@ fn buildConfiguration(
         std.json.fmt(initramfs_path, .{}),
         cpu_count,
         format_argument,
+        extra_kernel_args,
         memory_size_mib,
         cpu_count,
         scsi_controller_id,
@@ -167,6 +178,7 @@ test "HCS configuration maps ports and SCSI disks" {
         "C:\\actiond\\cas.vhd",
         "C:\\actiond\\runtimes.vhd",
         true,
+        " actiond.default_libc=glibc2.35 actiond.default_shell=bash actiond.scheduler=1",
         1024,
         4,
     );
@@ -176,5 +188,5 @@ test "HCS configuration maps ports and SCSI disks" {
     try std.testing.expect(std.mem.indexOf(u8, configuration, "LinuxKernelDirect") != null);
     try std.testing.expect(std.mem.indexOf(u8, configuration, "00001389-facb-11e6-bd58-64006a7986d3") != null);
     try std.testing.expect(std.mem.indexOf(u8, configuration, "actiond.cas_device=/dev/sda") != null);
-    try std.testing.expect(std.mem.indexOf(u8, configuration, "actiond.format_cas=1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, configuration, "actiond.format_cas=1 actiond.default_libc=glibc2.35 actiond.default_shell=bash actiond.scheduler=1\"") != null);
 }

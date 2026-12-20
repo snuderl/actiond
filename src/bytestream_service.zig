@@ -1,5 +1,6 @@
 const std = @import("std");
 const build_options = @import("actiond_build_options");
+const blob_fetch = @import("blob_fetch.zig");
 const body_sink = @import("body_sink.zig");
 const bytestream = @import("bytestream.zig");
 const cas = @import("cas.zig");
@@ -98,6 +99,39 @@ pub fn writeReadGrpcRecords(
             remaining -= n;
         }
     }
+}
+
+/// `writeReadGrpcRecords` with upstream read-through (hybrid task 2.4): a
+/// blob missing from the local CAS is first fetched whole into it through
+/// `read_through`, then served by the usual path, which handles offsets,
+/// limits and sendfile. This runs on the stream's response task, never on
+/// the connection's frame reader. With a null `read_through`, or when the
+/// upstream does not have the blob, this is `writeReadGrpcRecords`.
+pub fn writeReadGrpcRecordsReadThrough(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    store: cas.Store,
+    read_through: ?blob_fetch.ReadThrough,
+    request: bytestream.ReadRequest,
+    writer: body_sink.Writer,
+) !void {
+    if (read_through) |through| try fetchForRead(io, allocator, through, request);
+    return writeReadGrpcRecords(io, allocator, store, request, writer);
+}
+
+fn fetchForRead(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    through: blob_fetch.ReadThrough,
+    request: bytestream.ReadRequest,
+) !void {
+    // Invalid requests are rejected by `writeReadGrpcRecords`.
+    const resource = bytestream.parseBlobResource(allocator, request.resource_name) catch return;
+    if (request.read_offset < 0 or @as(u64, @intCast(request.read_offset)) > resource.digest.size_bytes) return;
+    if (through.fetcher.isLocal(io, resource.digest)) return;
+    var origin = through.origin;
+    origin.instance_name = resource.instance_name;
+    _ = try through.fetcher.fetchOne(io, origin, resource.digest);
 }
 
 fn appendReadResponseRecord(
@@ -707,4 +741,109 @@ test "writeReadGrpcRecords chunks large blobs into multiple gRPC messages" {
     try std.testing.expectEqualStrings("bbbbbbb", second_response.data);
 
     try std.testing.expectEqual(@as(?grpc_record.Message, null), try it.next());
+}
+
+const fake_upstream = @import("fake_upstream.zig");
+const grpc_call = @import("grpc_call.zig");
+const upstream = @import("upstream.zig");
+
+fn readAllForTest(
+    store: cas.Store,
+    read_through: ?blob_fetch.ReadThrough,
+    resource_name: []const u8,
+    offset: i64,
+    out: *std.ArrayListUnmanaged(u8),
+) !void {
+    var records: std.ArrayListUnmanaged(u8) = .empty;
+    defer records.deinit(std.testing.allocator);
+    var list_writer = body_sink.ArrayListWriter{ .out = &records };
+    try writeReadGrpcRecordsReadThrough(std.testing.io, std.testing.allocator, store, read_through, .{
+        .resource_name = resource_name,
+        .read_offset = offset,
+    }, list_writer.writer());
+    var it = grpc_record.Iterator.init(records.items);
+    while (try it.next()) |record| {
+        var reader = protobuf.Reader.init(record.payload);
+        const response = try bytestream.ReadResponse.decode(&reader);
+        try out.appendSlice(std.testing.allocator, response.data);
+    }
+}
+
+test "ByteStream Read fetches an upstream-only blob into the CAS and serves offsets" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = cas.Store.init(tmp.dir);
+    var index = staged_cas_index.Index{};
+    defer index.deinit(io, std.testing.allocator);
+    var fake = fake_upstream.FakeUpstream.init(std.testing.allocator);
+    defer fake.deinit();
+    fake.availability.backoff = .{ .initial_ns = std.time.ns_per_s * 3600, .max_ns = std.time.ns_per_s * 3600 };
+    var up = fake.interface();
+    var fetcher = blob_fetch.Fetcher.init(std.testing.allocator, store, &index, .{ .batch_blob_max_bytes = 0 });
+    defer fetcher.deinit(io);
+    var ctx = grpc_call.RequestContext{};
+    defer ctx.deinit(std.testing.allocator);
+    try ctx.capture(std.testing.allocator, grpc_call.authorization_header, "Bearer reader");
+    const through = blob_fetch.ReadThrough{ .fetcher = &fetcher, .origin = .{ .upstream = &up, .ctx = &ctx } };
+
+    var hash: [64]u8 = undefined;
+    const reapi_digest = try fake.putBlob(io, "upstream payload", &hash);
+    const digest = try cas.Digest.fromReapi(reapi_digest);
+    const name = try std.fmt.allocPrint(std.testing.allocator, "main/blobs/{s}/{d}", .{ reapi_digest.hash, reapi_digest.size_bytes });
+    defer std.testing.allocator.free(name);
+
+    // Without read-through the blob is simply missing.
+    var unused: std.ArrayListUnmanaged(u8) = .empty;
+    defer unused.deinit(std.testing.allocator);
+    try std.testing.expectError(error.FileNotFound, readAllForTest(store, null, name, 0, &unused));
+    try std.testing.expectEqual(@as(u32, 0), fake.callCount(.read_blob));
+
+    var data: std.ArrayListUnmanaged(u8) = .empty;
+    defer data.deinit(std.testing.allocator);
+    try readAllForTest(store, through, name, 9, &data);
+    try std.testing.expectEqualStrings("payload", data.items);
+    try std.testing.expect(try store.has(io, digest));
+    try std.testing.expect(index.contains(io, digest));
+    try std.testing.expectEqualStrings("main", fake.last_instance_name);
+    try std.testing.expectEqualStrings("Bearer reader", fake.last_ctx.authorization.?);
+
+    // Served locally from now on.
+    data.clearRetainingCapacity();
+    try readAllForTest(store, through, name, 0, &data);
+    try std.testing.expectEqualStrings("upstream payload", data.items);
+    try std.testing.expectEqual(@as(u32, 1), fake.callCount(.read_blob));
+}
+
+test "ByteStream Read of a blob missing on both sides or with the upstream offline is NOT_FOUND" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = cas.Store.init(tmp.dir);
+    var fake = fake_upstream.FakeUpstream.init(std.testing.allocator);
+    defer fake.deinit();
+    fake.availability.backoff = .{ .initial_ns = std.time.ns_per_s * 3600, .max_ns = std.time.ns_per_s * 3600 };
+    var up = fake.interface();
+    var fetcher = blob_fetch.Fetcher.init(std.testing.allocator, store, null, .{ .batch_blob_max_bytes = 0 });
+    defer fetcher.deinit(io);
+    const ctx = grpc_call.RequestContext{};
+    const through = blob_fetch.ReadThrough{ .fetcher = &fetcher, .origin = .{ .upstream = &up, .ctx = &ctx } };
+
+    const digest = cas.Digest.fromBytes("nowhere");
+    var hash: [64]u8 = undefined;
+    const name = try std.fmt.allocPrint(std.testing.allocator, "blobs/{s}/{d}", .{ digest.formatHex(&hash), digest.size_bytes });
+    defer std.testing.allocator.free(name);
+    var data: std.ArrayListUnmanaged(u8) = .empty;
+    defer data.deinit(std.testing.allocator);
+    try std.testing.expectError(error.FileNotFound, readAllForTest(store, through, name, 0, &data));
+    try std.testing.expectEqual(@as(u32, 1), fake.callCount(.read_blob));
+
+    fake.setTransportDown(true);
+    var present_hash: [64]u8 = undefined;
+    const present = try fake.putBlob(io, "present upstream", &present_hash);
+    const present_name = try std.fmt.allocPrint(std.testing.allocator, "blobs/{s}/{d}", .{ present.hash, present.size_bytes });
+    defer std.testing.allocator.free(present_name);
+    try std.testing.expectError(error.FileNotFound, readAllForTest(store, through, present_name, 0, &data));
+    try std.testing.expectError(error.FileNotFound, readAllForTest(store, through, present_name, 0, &data));
+    try std.testing.expectEqual(@as(u32, 2), fake.callCount(.read_blob));
 }

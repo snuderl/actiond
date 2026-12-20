@@ -119,6 +119,14 @@ _COREUTILS_APPLETS = [
     "yes",
 ]
 
+# Programs that a static GNU-compatible findutils (uutils) provides, one binary each. When the
+# runtime includes it they replace busybox's: busybox find lacks GNU predicates such as `-delete`,
+# which rules_java's per-proto JavaProtoIfSetGen actions use.
+_FINDUTILS_PROGRAMS = [
+    "find",
+    "xargs",
+]
+
 # Without busybox, /usr/bin/env is a stub that only resolves `env bash` and `env sh`.
 _ENV_STUB = """#!/bin/bash
 case "$1" in
@@ -156,6 +164,10 @@ def _shell_deb_runtime_impl(rctx):
         fail("coreutils_url and coreutils_sha256 must be set together")
     if rctx.attr.coreutils_url and not rctx.attr.busybox_url:
         fail("coreutils_url requires busybox_url, which provides the remaining applets")
+    if bool(rctx.attr.findutils_url) != bool(rctx.attr.findutils_sha256):
+        fail("findutils_url and findutils_sha256 must be set together")
+    if rctx.attr.findutils_url and not rctx.attr.busybox_url:
+        fail("findutils_url requires busybox_url, which provides the remaining applets")
 
     _extract_deb(rctx, rctx.attr.urls[0], rctx.attr.sha256s[0], "deb")
 
@@ -201,10 +213,27 @@ def _shell_deb_runtime_impl(rctx):
             debs.append(rctx.attr.coreutils_url)
             coreutils_applets = _COREUTILS_APPLETS
             entries.extend(["s\tusr/bin/%s\t/bin/coreutils" % applet for applet in coreutils_applets])
+        findutils_programs = []
+        if rctx.attr.findutils_url:
+            rctx.download_and_extract(
+                url = rctx.attr.findutils_url,
+                sha256 = rctx.attr.findutils_sha256,
+                stripPrefix = rctx.attr.findutils_strip_prefix,
+                output = "findutils",
+            )
+            for program in _FINDUTILS_PROGRAMS:
+                if not rctx.path("findutils/" + program).exists:
+                    fail("expected a static %s binary at the findutils archive root" % program)
+                rctx.rename("findutils/" + program, "root/bin/" + program)
+                entries.append("f\tbin/%s\t" % program)
+                entries.append("s\tusr/bin/%s\t/bin/%s" % (program, program))
+                tree_srcs.append("root/bin/" + program)
+            debs.append(rctx.attr.findutils_url)
+            findutils_programs = _FINDUTILS_PROGRAMS
         entries.extend([
             "s\tusr/bin/%s\t/bin/busybox" % applet
             for applet in _BUSYBOX_APPLETS
-            if applet not in coreutils_applets
+            if applet not in coreutils_applets and applet not in findutils_programs
         ])
     else:
         rctx.file("root/usr/bin/env", _ENV_STUB, executable = True)
@@ -251,6 +280,9 @@ shell_deb_runtime = repository_rule(
         "coreutils_sha256": attr.string(),
         "coreutils_strip_prefix": attr.string(),
         "coreutils_url": attr.string(doc = "Optional static GNU-compatible coreutils archive (e.g. uutils musl); its applets replace busybox's."),
+        "findutils_sha256": attr.string(),
+        "findutils_strip_prefix": attr.string(),
+        "findutils_url": attr.string(doc = "Optional static GNU-compatible findutils archive (e.g. uutils musl) with `find` and `xargs` at its root; they replace busybox's."),
         "shell": attr.string(mandatory = True),
         "sha256s": attr.string_list(mandatory = True),
         "urls": attr.string_list(mandatory = True),

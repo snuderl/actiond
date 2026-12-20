@@ -1,5 +1,6 @@
 const std = @import("std");
 const build_options = @import("actiond_build_options");
+const blob_fetch = @import("blob_fetch.zig");
 const cas = @import("cas.zig");
 const reapi = @import("reapi.zig");
 const staged_cas_index = @import("staged_cas_index.zig");
@@ -29,6 +30,68 @@ pub fn findMissingBlobsWithIndex(
     }
 
     return .{ .missing_blob_digests = try missing.toOwnedSlice(allocator) };
+}
+
+/// FindMissingBlobs over the union of the local CAS and `through`'s upstream
+/// (hybrid task 2.2): the local misses are sent upstream in one call, and a
+/// blob is reported missing only when both sides lack it. Blobs found only
+/// upstream are not added to `presence_index`, which keeps meaning "in the
+/// local CAS". When the upstream is offline or fails, the local misses are
+/// reported, so Bazel uploads them here. Blobs whose fetch from the upstream
+/// recently failed (`blob_fetch.RecentFailures`) are reported missing without
+/// asking, so Bazel uploads them instead of retrying a fetch that keeps
+/// failing. With a null `through` this is `findMissingBlobsWithIndex`.
+pub fn findMissingBlobsUnion(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    store: cas.Store,
+    presence_index: ?*staged_cas_index.Index,
+    through: ?blob_fetch.ReadThrough,
+    request: reapi.FindMissingBlobsRequest,
+) !reapi.FindMissingBlobsResponse {
+    var response = try findMissingBlobsWithIndex(io, allocator, store, presence_index, request);
+    const source = (through orelse return response).origin;
+    const fetcher = through.?.fetcher;
+    const local_misses = response.missing_blob_digests;
+    if (local_misses.len == 0) return response;
+    errdefer response.deinit(allocator);
+
+    const missing_upstream = try allocator.alloc(bool, local_misses.len);
+    defer allocator.free(missing_upstream);
+    var ask: std.ArrayListUnmanaged(reapi.Digest) = .empty;
+    defer ask.deinit(allocator);
+    var ask_slots: std.ArrayListUnmanaged(usize) = .empty;
+    defer ask_slots.deinit(allocator);
+    for (local_misses, missing_upstream, 0..) |digest, *missing, slot| {
+        // `findMissingBlobsWithIndex` already validated every digest.
+        const local = cas.Digest.fromReapi(digest) catch unreachable;
+        missing.* = fetcher.recentlyFailed(io, local);
+        if (missing.*) continue;
+        try ask.append(allocator, digest);
+        try ask_slots.append(allocator, slot);
+    }
+    if (ask.items.len != 0) {
+        const ask_missing = try allocator.alloc(bool, ask.items.len);
+        defer allocator.free(ask_missing);
+        source.upstream.findMissingBlobs(io, allocator, source.callOptions(), ask.items, ask_missing) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return response,
+        };
+        for (ask_slots.items, ask_missing) |slot, missing| missing_upstream[slot] = missing;
+    }
+
+    var count: usize = 0;
+    for (missing_upstream) |missing| count += @intFromBool(missing);
+    const missing_both = try allocator.alloc(reapi.Digest, count);
+    var next: usize = 0;
+    for (local_misses, missing_upstream) |digest, missing| {
+        if (!missing) continue;
+        missing_both[next] = digest;
+        next += 1;
+    }
+    allocator.free(local_misses);
+    response.missing_blob_digests = missing_both;
+    return response;
 }
 
 pub fn batchUpdateBlobsWithIndex(
@@ -171,6 +234,64 @@ pub fn batchReadBlobs(
     }
 
     return .{ .response = .{ .responses = try responses.toOwnedSlice(allocator) } };
+}
+
+/// BatchReadBlobs that fetches local misses from the upstream through
+/// `read_through` (hybrid task 2.2) and fills them in, within the same
+/// aggregate response limit. Blobs the upstream lacks, or that cannot be
+/// fetched (offline, errors, bad bytes), stay NOT_FOUND. With a null
+/// `read_through` this is `batchReadBlobs`.
+pub fn batchReadBlobsUnion(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    store: cas.Store,
+    read_through: ?blob_fetch.ReadThrough,
+    request: reapi.BatchReadBlobsRequest,
+) !BatchReadResult {
+    var result = try batchReadBlobs(io, allocator, store, request);
+    const through = read_through orelse return result;
+    errdefer result.deinit(allocator);
+    // Allocated by `batchReadBlobs` above.
+    const items: []reapi.BatchReadBlobsResponse.Item = @constCast(result.response.responses);
+
+    var slots: std.ArrayListUnmanaged(usize) = .empty;
+    defer slots.deinit(allocator);
+    var digests: std.ArrayListUnmanaged(cas.Digest) = .empty;
+    defer digests.deinit(allocator);
+    var used_bytes: usize = 0;
+    for (items, 0..) |item, slot| {
+        used_bytes += item.data.len;
+        if (item.status.code != .not_found) continue;
+        const digest = cas.Digest.fromReapi(item.digest) catch continue;
+        try slots.append(allocator, slot);
+        try digests.append(allocator, digest);
+    }
+    if (slots.items.len == 0) return result;
+
+    const fetched = try allocator.alloc(blob_fetch.Result, slots.items.len);
+    defer allocator.free(fetched);
+    through.fetcher.fetch(io, through.origin, digests.items, fetched) catch |err| switch (err) {
+        error.ExecutionCancelled => return result,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+
+    var remaining_batch_bytes = max_batch_total_size_bytes -| used_bytes;
+    for (slots.items, digests.items, fetched) |slot, digest, outcome| {
+        if (outcome != .local) continue;
+        const item = &items[slot];
+        const data = store.readAllocLimit(io, allocator, digest, remaining_batch_bytes) catch |err| switch (err) {
+            error.FileNotFound, error.InvalidDigestSize => continue,
+            error.FileTooBig => {
+                item.status = .{ .code = .resource_exhausted, .message = "batch read exceeds maximum size" };
+                continue;
+            },
+            else => |e| return e,
+        };
+        remaining_batch_bytes -= data.len;
+        item.data = data;
+        item.status = .{};
+    }
+    return result;
 }
 
 test "findMissingBlobs returns only absent digests" {
@@ -418,4 +539,242 @@ test "batchReadBlobs enforces the advertised aggregate response size" {
     try std.testing.expectEqual(reapi.StatusCode.resource_exhausted, result.response.responses[1].status.code);
     try std.testing.expectEqual(reapi.StatusCode.ok, result.response.responses[2].status.code);
     try std.testing.expectEqualStrings("small", result.response.responses[2].data);
+}
+
+const fake_upstream = @import("fake_upstream.zig");
+const grpc_call = @import("grpc_call.zig");
+const upstream = @import("upstream.zig");
+
+const UnionEnv = struct {
+    tmp: std.testing.TmpDir,
+    store: cas.Store,
+    index: staged_cas_index.Index,
+    fake: fake_upstream.FakeUpstream,
+    up: upstream.Upstream,
+    ctx: grpc_call.RequestContext,
+    fetcher: blob_fetch.Fetcher,
+
+    fn init(self: *UnionEnv) void {
+        self.tmp = std.testing.tmpDir(.{});
+        self.store = cas.Store.init(self.tmp.dir);
+        self.index = .{};
+        self.fake = fake_upstream.FakeUpstream.init(std.testing.allocator);
+        self.fake.availability.backoff = .{ .initial_ns = std.time.ns_per_s * 3600, .max_ns = std.time.ns_per_s * 3600 };
+        self.up = self.fake.interface();
+        self.ctx = .{};
+        self.fetcher = blob_fetch.Fetcher.init(std.testing.allocator, self.store, &self.index, .{});
+    }
+
+    fn deinit(self: *UnionEnv) void {
+        self.fetcher.deinit(std.testing.io);
+        self.index.deinit(std.testing.io, std.testing.allocator);
+        self.fake.deinit();
+        self.tmp.cleanup();
+    }
+
+    fn origin(self: *UnionEnv) blob_fetch.Origin {
+        return .{ .upstream = &self.up, .ctx = &self.ctx };
+    }
+
+    fn readThrough(self: *UnionEnv) blob_fetch.ReadThrough {
+        return .{ .fetcher = &self.fetcher, .origin = self.origin() };
+    }
+
+    fn putUpstream(self: *UnionEnv, data: []const u8) !cas.Digest {
+        var hash: [64]u8 = undefined;
+        return cas.Digest.fromReapi(try self.fake.putBlob(std.testing.io, data, &hash));
+    }
+};
+
+test "findMissingBlobsUnion reports only blobs missing on both sides" {
+    var env: UnionEnv = undefined;
+    env.init();
+    defer env.deinit();
+    const io = std.testing.io;
+
+    const local = try env.store.putBytes(io, "local");
+    const upstream_only = try env.putUpstream("upstream only");
+    const nowhere = cas.Digest.fromBytes("nowhere");
+    var hashes: [3][64]u8 = undefined;
+    const request = reapi.FindMissingBlobsRequest{ .blob_digests = &.{
+        local.toReapi(&hashes[0]),
+        upstream_only.toReapi(&hashes[1]),
+        nowhere.toReapi(&hashes[2]),
+    } };
+
+    var response = try findMissingBlobsUnion(io, std.testing.allocator, env.store, &env.index, env.readThrough(), request);
+    defer response.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), response.missing_blob_digests.len);
+    try std.testing.expect(response.missing_blob_digests[0].eql(nowhere.toReapi(&hashes[2])));
+    try std.testing.expectEqual(@as(u32, 1), env.fake.callCount(.find_missing_blobs));
+    // Upstream-only blobs are not "present in the local CAS".
+    try std.testing.expect(env.index.contains(io, local));
+    try std.testing.expect(!env.index.contains(io, upstream_only));
+    try std.testing.expect(!try env.store.has(io, upstream_only));
+
+    // No local misses: no upstream call.
+    var all_local = try findMissingBlobsUnion(io, std.testing.allocator, env.store, &env.index, env.readThrough(), .{
+        .blob_digests = &.{local.toReapi(&hashes[0])},
+    });
+    defer all_local.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 0), all_local.missing_blob_digests.len);
+    try std.testing.expectEqual(@as(u32, 1), env.fake.callCount(.find_missing_blobs));
+}
+
+test "findMissingBlobsUnion falls back to local misses when the upstream fails or is offline" {
+    var env: UnionEnv = undefined;
+    env.init();
+    defer env.deinit();
+    const io = std.testing.io;
+
+    const upstream_only = try env.putUpstream("upstream only");
+    const nowhere = cas.Digest.fromBytes("nowhere");
+    var hashes: [2][64]u8 = undefined;
+    const request = reapi.FindMissingBlobsRequest{ .blob_digests = &.{
+        upstream_only.toReapi(&hashes[0]),
+        nowhere.toReapi(&hashes[1]),
+    } };
+
+    env.fake.injectFailure(io, .find_missing_blobs, .{ .status = .{ .code = .permission_denied } }, 1);
+    var failed = try findMissingBlobsUnion(io, std.testing.allocator, env.store, &env.index, env.readThrough(), request);
+    defer failed.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 2), failed.missing_blob_digests.len);
+
+    env.fake.setTransportDown(true);
+    var down = try findMissingBlobsUnion(io, std.testing.allocator, env.store, &env.index, env.readThrough(), request);
+    defer down.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 2), down.missing_blob_digests.len);
+    const calls = env.fake.callCount(.find_missing_blobs);
+    var offline = try findMissingBlobsUnion(io, std.testing.allocator, env.store, &env.index, env.readThrough(), request);
+    defer offline.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 2), offline.missing_blob_digests.len);
+    try std.testing.expect(offline.missing_blob_digests[0].eql(upstream_only.toReapi(&hashes[0])));
+    try std.testing.expectEqual(calls, env.fake.callCount(.find_missing_blobs));
+
+    // Without an origin the upstream is not consulted.
+    env.fake.setTransportDown(false);
+    env.fake.availability.recordSuccess();
+    var local_only = try findMissingBlobsUnion(io, std.testing.allocator, env.store, &env.index, null, request);
+    defer local_only.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 2), local_only.missing_blob_digests.len);
+    try std.testing.expectEqual(calls, env.fake.callCount(.find_missing_blobs));
+}
+
+test "findMissingBlobsUnion reports a blob missing once fetching it from the upstream failed" {
+    var env: UnionEnv = undefined;
+    env.init();
+    defer env.deinit();
+    const io = std.testing.io;
+
+    // The upstream claims `broken` but serves bytes that do not match it.
+    const broken = cas.Digest.fromBytes("the real bytes");
+    var hashes: [2][64]u8 = undefined;
+    try env.fake.putBlobAs(io, broken.toReapi(&hashes[0]), "the fake bytes");
+    const healthy = try env.putUpstream("healthy upstream blob");
+    const request = reapi.FindMissingBlobsRequest{ .blob_digests = &.{
+        broken.toReapi(&hashes[0]),
+        healthy.toReapi(&hashes[1]),
+    } };
+
+    var before = try findMissingBlobsUnion(io, std.testing.allocator, env.store, &env.index, env.readThrough(), request);
+    defer before.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 0), before.missing_blob_digests.len);
+
+    // What an Execute's input pre-fetch or a BatchReadBlobs would do.
+    try std.testing.expectEqual(blob_fetch.Result.unavailable, try env.fetcher.fetchOne(io, env.origin(), broken));
+
+    // Now reported missing, so Bazel uploads it; the healthy blob is still
+    // checked upstream.
+    const calls = env.fake.callCount(.find_missing_blobs);
+    var after = try findMissingBlobsUnion(io, std.testing.allocator, env.store, &env.index, env.readThrough(), request);
+    defer after.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), after.missing_blob_digests.len);
+    try std.testing.expect(after.missing_blob_digests[0].eql(broken.toReapi(&hashes[0])));
+    try std.testing.expectEqual(calls + 1, env.fake.callCount(.find_missing_blobs));
+
+    // When every local miss recently failed, the upstream is not asked.
+    var only_broken = try findMissingBlobsUnion(io, std.testing.allocator, env.store, &env.index, env.readThrough(), .{
+        .blob_digests = &.{broken.toReapi(&hashes[0])},
+    });
+    defer only_broken.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), only_broken.missing_blob_digests.len);
+    try std.testing.expectEqual(calls + 1, env.fake.callCount(.find_missing_blobs));
+
+    // After Bazel uploads the real bytes the blob is local and not missing.
+    _ = try env.store.putBytes(io, "the real bytes");
+    var uploaded = try findMissingBlobsUnion(io, std.testing.allocator, env.store, &env.index, env.readThrough(), request);
+    defer uploaded.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 0), uploaded.missing_blob_digests.len);
+}
+
+test "batchReadBlobsUnion fills local misses from the upstream" {
+    var env: UnionEnv = undefined;
+    env.init();
+    defer env.deinit();
+    const io = std.testing.io;
+
+    const local = try env.store.putBytes(io, "local");
+    const upstream_only = try env.putUpstream("upstream only");
+    const nowhere = cas.Digest.fromBytes("nowhere");
+    var hashes: [3][64]u8 = undefined;
+    const request = reapi.BatchReadBlobsRequest{ .digests = &.{
+        local.toReapi(&hashes[0]),
+        upstream_only.toReapi(&hashes[1]),
+        nowhere.toReapi(&hashes[2]),
+    } };
+
+    var result = try batchReadBlobsUnion(io, std.testing.allocator, env.store, env.readThrough(), request);
+    defer result.deinit(std.testing.allocator);
+    const items = result.response.responses;
+    try std.testing.expectEqual(reapi.StatusCode.ok, items[0].status.code);
+    try std.testing.expectEqualStrings("local", items[0].data);
+    try std.testing.expectEqual(reapi.StatusCode.ok, items[1].status.code);
+    try std.testing.expectEqualStrings("upstream only", items[1].data);
+    try std.testing.expectEqual(reapi.StatusCode.not_found, items[2].status.code);
+    try std.testing.expect(try env.store.has(io, upstream_only));
+    try std.testing.expect(env.index.contains(io, upstream_only));
+    // Only the two local misses were asked for, in one call.
+    try std.testing.expectEqual(@as(u32, 1), env.fake.callCount(.batch_read_blobs));
+}
+
+test "batchReadBlobsUnion keeps misses when the upstream is offline and applies the size limit" {
+    var env: UnionEnv = undefined;
+    env.init();
+    defer env.deinit();
+    const io = std.testing.io;
+
+    const big_local_bytes = try std.testing.allocator.alloc(u8, 3 * 1024 * 1024);
+    defer std.testing.allocator.free(big_local_bytes);
+    @memset(big_local_bytes, 'l');
+    const big_upstream_bytes = try std.testing.allocator.alloc(u8, 2 * 1024 * 1024);
+    defer std.testing.allocator.free(big_upstream_bytes);
+    @memset(big_upstream_bytes, 'u');
+    const big_local = try env.store.putBytes(io, big_local_bytes);
+    const big_upstream = try env.putUpstream(big_upstream_bytes);
+    const small_upstream = try env.putUpstream("small");
+    var hashes: [3][64]u8 = undefined;
+    const request = reapi.BatchReadBlobsRequest{ .digests = &.{
+        big_local.toReapi(&hashes[0]),
+        big_upstream.toReapi(&hashes[1]),
+        small_upstream.toReapi(&hashes[2]),
+    } };
+
+    env.fake.setTransportDown(true);
+    var offline = try batchReadBlobsUnion(io, std.testing.allocator, env.store, env.readThrough(), request);
+    defer offline.deinit(std.testing.allocator);
+    try std.testing.expectEqual(reapi.StatusCode.ok, offline.response.responses[0].status.code);
+    try std.testing.expectEqual(reapi.StatusCode.not_found, offline.response.responses[1].status.code);
+    try std.testing.expectEqual(reapi.StatusCode.not_found, offline.response.responses[2].status.code);
+
+    env.fake.setTransportDown(false);
+    env.fake.availability.recordSuccess();
+    var online = try batchReadBlobsUnion(io, std.testing.allocator, env.store, env.readThrough(), request);
+    defer online.deinit(std.testing.allocator);
+    try std.testing.expectEqual(reapi.StatusCode.ok, online.response.responses[0].status.code);
+    // 3 MiB + 2 MiB exceeds the 4 MiB response limit; the blob is local now
+    // and readable through ByteStream.
+    try std.testing.expectEqual(reapi.StatusCode.resource_exhausted, online.response.responses[1].status.code);
+    try std.testing.expect(try env.store.has(io, big_upstream));
+    try std.testing.expectEqual(reapi.StatusCode.ok, online.response.responses[2].status.code);
+    try std.testing.expectEqualStrings("small", online.response.responses[2].data);
 }

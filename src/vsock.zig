@@ -5,6 +5,8 @@ const linux = std.os.linux;
 
 pub const control_port: u32 = 5000;
 pub const grpc_port: u32 = 5001;
+/// Guest listener for host-opened upstream tunnel connections (`egress.zig`).
+pub const egress_port: u32 = 5002;
 pub const any_cid: u32 = 0xffffffff;
 pub const backlog: u32 = 128;
 

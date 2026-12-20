@@ -31,9 +31,22 @@ pub const Store = struct {
         result: reapi.ActionResult,
     ) !void {
         if (result.encodedLen() > max_action_result_bytes) return error.ActionResultTooLarge;
-        if (!self.layout_ready) try self.ensureLayout(io);
         const bytes = try reapi.encodeAlloc(allocator, result);
         defer allocator.free(bytes);
+        return self.putEncoded(io, allocator, action_digest, bytes);
+    }
+
+    /// Stores an encoded ActionResult as is, e.g. bytes relayed from the
+    /// upstream ActionCache, so fields this codebase does not model survive.
+    pub fn putEncoded(
+        self: Store,
+        io: std.Io,
+        allocator: std.mem.Allocator,
+        action_digest: cas.Digest,
+        bytes: []const u8,
+    ) !void {
+        if (bytes.len > max_action_result_bytes) return error.ActionResultTooLarge;
+        if (!self.layout_ready) try self.ensureLayout(io);
 
         const path = try keyPath(allocator, action_digest);
         defer allocator.free(path);
@@ -75,10 +88,17 @@ pub const Store = struct {
         errdefer allocator.free(bytes);
 
         var reader = protobuf.Reader.init(bytes);
-        return .{
-            .bytes = bytes,
-            .result = try reapi.ActionResult.decodeOwned(allocator, &reader),
+        const result = reapi.ActionResult.decodeOwned(allocator, &reader) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                // An entry torn by a VM that stopped before the guest flushed
+                // its page cache (e.g. zero-filled data blocks) is a miss: the
+                // action runs again and its result replaces the entry.
+                std.log.warn("ActionCache entry {s} ({d} bytes) does not decode: {s}; treating it as a miss", .{ path, bytes.len, @errorName(err) });
+                return error.FileNotFound;
+            },
         };
+        return .{ .bytes = bytes, .result = result };
     }
 
     fn readActionResultBytes(
@@ -147,6 +167,40 @@ test "Store persists ActionResult by action digest" {
 
     try std.testing.expectEqual(@as(i32, 3), entry.result.exit_code);
     try std.testing.expect(entry.result.stdout_digest.?.eql(stdout_digest.toReapi(&stdout_hash)));
+}
+
+test "Store.get treats an entry that does not decode as a miss" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const store = Store.init(tmp.dir);
+    const action_digest = cas.Digest.fromBytes("torn action");
+    // What a VM stopped before the guest flushed leaves behind: the entry's
+    // size made it to disk, its data blocks did not.
+    try store.putEncoded(std.testing.io, std.testing.allocator, action_digest, &([_]u8{0} ** 64));
+    try std.testing.expectError(error.FileNotFound, store.get(std.testing.io, std.testing.allocator, action_digest));
+
+    // A later result replaces it.
+    try store.put(std.testing.io, std.testing.allocator, action_digest, .{ .exit_code = 0 });
+    var entry = try store.get(std.testing.io, std.testing.allocator, action_digest);
+    defer entry.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(i32, 0), entry.result.exit_code);
+}
+
+test "Store.putEncoded keeps the bytes it was given" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const store = Store.init(tmp.dir);
+    const action_digest = cas.Digest.fromBytes("relayed action");
+    // Unknown field 99 followed by exit_code = 7.
+    const raw = [_]u8{ 0x98, 0x06, 0x01, 0x20, 0x07 };
+    try store.putEncoded(std.testing.io, std.testing.allocator, action_digest, &raw);
+
+    var entry = try store.get(std.testing.io, std.testing.allocator, action_digest);
+    defer entry.deinit(std.testing.allocator);
+    try std.testing.expectEqualSlices(u8, &raw, entry.bytes);
+    try std.testing.expectEqual(@as(i32, 7), entry.result.exit_code);
 }
 
 test "Store replaces ActionResult through a complete temporary sibling" {

@@ -69,6 +69,137 @@ fn slice(bytes: []const u8, segment: Segment) []const u8 {
     return bytes[segment.start..segment.end];
 }
 
+/// ByteStream blob encodings (REAPI `Compressor.Value`). Only zstd is used.
+pub const Compressor = enum {
+    identity,
+    zstd,
+
+    fn segment(self: Compressor) []const u8 {
+        return switch (self) {
+            .identity => unreachable,
+            .zstd => "zstd",
+        };
+    }
+};
+
+/// A client-side ByteStream resource name, borrowing from the parsed text.
+pub const Resource = struct {
+    instance_name: []const u8 = "",
+    /// Set for Write resource names.
+    upload_uuid: ?[]const u8 = null,
+    compressor: Compressor = .identity,
+    /// Lowercase hex digest hash.
+    hash: []const u8,
+    /// Uncompressed size, also for compressed resources.
+    size_bytes: u64,
+
+    /// `{instance}/[uploads/{uuid}/]blobs/{hash}/{size}` or
+    /// `.../compressed-blobs/{compressor}/{hash}/{size}`. Caller owns the result.
+    pub fn allocName(self: Resource, allocator: std.mem.Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        const w = &out.writer;
+        if (self.instance_name.len > 0) try w.print("{s}/", .{self.instance_name});
+        if (self.upload_uuid) |uuid| try w.print("uploads/{s}/", .{uuid});
+        switch (self.compressor) {
+            .identity => try w.writeAll("blobs/"),
+            else => |c| try w.print("compressed-blobs/{s}/", .{c.segment()}),
+        }
+        try w.print("{s}/{d}", .{ self.hash, self.size_bytes });
+        return out.toOwnedSlice();
+    }
+};
+
+pub const ResourceOptions = struct {
+    instance_name: []const u8 = "",
+    compressor: Compressor = .identity,
+};
+
+/// Resource name for ByteStream.Read of a blob. Caller owns the result.
+pub fn readResourceName(allocator: std.mem.Allocator, hash: []const u8, size_bytes: u64, options: ResourceOptions) ![]u8 {
+    return (Resource{ .instance_name = options.instance_name, .compressor = options.compressor, .hash = hash, .size_bytes = size_bytes }).allocName(allocator);
+}
+
+/// Resource name for ByteStream.Write of a blob. `upload_uuid` comes from
+/// `newUploadUuid`. Caller owns the result.
+pub fn writeResourceName(allocator: std.mem.Allocator, upload_uuid: []const u8, hash: []const u8, size_bytes: u64, options: ResourceOptions) ![]u8 {
+    return (Resource{ .instance_name = options.instance_name, .upload_uuid = upload_uuid, .compressor = options.compressor, .hash = hash, .size_bytes = size_bytes }).allocName(allocator);
+}
+
+/// A random version 4 UUID in canonical lowercase form.
+pub fn newUploadUuid(io: std.Io) [36]u8 {
+    var bytes: [16]u8 = undefined;
+    io.random(&bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    var out: [36]u8 = undefined;
+    const hex = "0123456789abcdef";
+    var o: usize = 0;
+    for (bytes, 0..) |byte, i| {
+        if (i == 4 or i == 6 or i == 8 or i == 10) {
+            out[o] = '-';
+            o += 1;
+        }
+        out[o] = hex[byte >> 4];
+        out[o + 1] = hex[byte & 0x0f];
+        o += 2;
+    }
+    return out;
+}
+
+/// Parses a `blobs` or `compressed-blobs` resource name without allocating.
+/// The result borrows from `resource_name`. Unlike `parseBlobResource`, the
+/// hash is not decoded, so any digest length is accepted.
+pub fn parseResource(resource_name: []const u8) Error!Resource {
+    var segments: [64]Segment = undefined;
+    var count: usize = 0;
+    var start: usize = 0;
+    while (true) {
+        const end = std.mem.indexOfScalarPos(u8, resource_name, start, '/') orelse resource_name.len;
+        if (end == start) return error.InvalidResourceName;
+        if (count == segments.len) return error.InvalidResourceName;
+        segments[count] = .{ .start = start, .end = end };
+        count += 1;
+        if (end == resource_name.len) break;
+        start = end + 1;
+    }
+
+    const segs = segments[0..count];
+    for (segs, 0..) |segment, i| {
+        const name = slice(resource_name, segment);
+        var compressor: Compressor = .identity;
+        var tail: usize = undefined;
+        if (std.mem.eql(u8, name, "blobs")) {
+            tail = i + 1;
+        } else if (std.mem.eql(u8, name, "compressed-blobs")) {
+            if (i + 1 >= segs.len) return error.InvalidResourceName;
+            const value = slice(resource_name, segs[i + 1]);
+            compressor = if (std.mem.eql(u8, value, "zstd")) .zstd else return error.InvalidResourceName;
+            tail = i + 2;
+        } else continue;
+        if (tail + 2 != segs.len) return error.InvalidResourceName;
+
+        const hash = slice(resource_name, segs[tail]);
+        for (hash) |ch| if (!std.ascii.isHex(ch)) return error.InvalidResourceName;
+        const size = std.fmt.parseInt(u64, slice(resource_name, segs[tail + 1]), 10) catch return error.InvalidSize;
+
+        var upload_uuid: ?[]const u8 = null;
+        var prefix_end = i;
+        if (i >= 2 and std.mem.eql(u8, slice(resource_name, segs[i - 2]), "uploads")) {
+            upload_uuid = slice(resource_name, segs[i - 1]);
+            prefix_end = i - 2;
+        }
+        return .{
+            .instance_name = if (prefix_end == 0) "" else resource_name[0 .. segs[prefix_end].start - 1],
+            .upload_uuid = upload_uuid,
+            .compressor = compressor,
+            .hash = hash,
+            .size_bytes = size,
+        };
+    }
+    return error.InvalidResourceName;
+}
+
 pub const ReadRequest = struct {
     resource_name: []const u8 = "",
     read_offset: i64 = 0,
@@ -214,4 +345,64 @@ test "ByteStream messages round-trip borrowed protobuf views" {
     var response_reader = protobuf.Reader.init(response_encoded);
     const response = try WriteResponse.decode(&response_reader);
     try std.testing.expectEqual(@as(i64, 4), response.committed_size);
+}
+
+test "client resource names round-trip for blobs and compressed-blobs" {
+    const allocator = std.testing.allocator;
+    const hash = "0bcd" ** 16;
+    const uuid = newUploadUuid(std.testing.io);
+
+    const cases = [_]struct { resource: Resource, text: []const u8 }{
+        .{ .resource = .{ .hash = hash, .size_bytes = 5 }, .text = "blobs/" ++ hash ++ "/5" },
+        .{ .resource = .{ .instance_name = "a/b", .compressor = .zstd, .hash = hash, .size_bytes = 12345678 }, .text = "a/b/compressed-blobs/zstd/" ++ hash ++ "/12345678" },
+        .{ .resource = .{ .instance_name = "main", .upload_uuid = &uuid, .compressor = .zstd, .hash = hash, .size_bytes = 0 }, .text = "" },
+        .{ .resource = .{ .upload_uuid = &uuid, .hash = hash, .size_bytes = 7 }, .text = "" },
+    };
+    for (cases) |case| {
+        const name = try case.resource.allocName(allocator);
+        defer allocator.free(name);
+        if (case.text.len > 0) try std.testing.expectEqualStrings(case.text, name);
+        const parsed = try parseResource(name);
+        try std.testing.expectEqualStrings(case.resource.instance_name, parsed.instance_name);
+        try std.testing.expectEqual(case.resource.compressor, parsed.compressor);
+        try std.testing.expectEqualStrings(case.resource.hash, parsed.hash);
+        try std.testing.expectEqual(case.resource.size_bytes, parsed.size_bytes);
+        if (case.resource.upload_uuid) |expected| {
+            try std.testing.expectEqualStrings(expected, parsed.upload_uuid.?);
+        } else try std.testing.expect(parsed.upload_uuid == null);
+    }
+
+    const read_name = try readResourceName(allocator, hash, 9, .{ .instance_name = "x", .compressor = .zstd });
+    defer allocator.free(read_name);
+    try std.testing.expectEqualStrings("x/compressed-blobs/zstd/" ++ hash ++ "/9", read_name);
+    const write_name = try writeResourceName(allocator, &uuid, hash, 9, .{ .compressor = .zstd });
+    defer allocator.free(write_name);
+    try std.testing.expectEqualStrings("uploads/" ++ uuid ++ "/compressed-blobs/zstd/" ++ hash ++ "/9", write_name);
+}
+
+test "parseResource rejects malformed names" {
+    const hash = "0bcd" ** 16;
+    const bad = [_][]const u8{
+        "",
+        "blobs/" ++ hash,
+        "blobs/" ++ hash ++ "/5/extra",
+        "compressed-blobs/deflate/" ++ hash ++ "/5",
+        "compressed-blobs/zstd/" ++ hash,
+        "a//blobs/" ++ hash ++ "/5",
+        "blobs/not-hex/5",
+        "instance/actions/" ++ hash ++ "/5",
+    };
+    for (bad) |name| try std.testing.expectError(error.InvalidResourceName, parseResource(name));
+    try std.testing.expectError(error.InvalidSize, parseResource("blobs/" ++ hash ++ "/-1"));
+}
+
+test "upload UUIDs are random version 4 UUIDs" {
+    const a = newUploadUuid(std.testing.io);
+    const b = newUploadUuid(std.testing.io);
+    try std.testing.expect(!std.mem.eql(u8, &a, &b));
+    try std.testing.expectEqual(@as(u8, '4'), a[14]);
+    try std.testing.expect(std.mem.indexOfScalar(u8, "89ab", a[19]) != null);
+    for (a, 0..) |ch, i| {
+        if (i == 8 or i == 13 or i == 18 or i == 23) try std.testing.expectEqual(@as(u8, '-'), ch) else try std.testing.expect(std.ascii.isHex(ch));
+    }
 }

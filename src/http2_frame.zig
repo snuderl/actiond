@@ -13,6 +13,9 @@ pub const Error = error{
     InvalidWindowUpdate,
 };
 
+/// Non-exhaustive: any type byte decodes to a valid value. RFC 9113 section
+/// 4.1 requires endpoints to ignore frames of unknown type, so every switch
+/// over a received `Type` needs a `_` prong that skips the frame.
 pub const Type = enum(u8) {
     data = 0,
     headers = 1,
@@ -24,6 +27,7 @@ pub const Type = enum(u8) {
     goaway = 7,
     window_update = 8,
     continuation = 9,
+    _,
 };
 
 pub const ErrorCode = enum(u32) {
@@ -161,6 +165,20 @@ test "frame header round trips" {
     try std.testing.expectEqual(Type.headers, decoded.type);
     try std.testing.expectEqual(flag_end_headers, decoded.flags);
     try std.testing.expectEqual(@as(u31, 7), decoded.stream_id);
+}
+
+test "frame header decodes unknown frame types without trapping" {
+    var bytes: [header_len]u8 = .{ 0, 0, 3, 0xfa, 0x5, 0, 0, 0, 9 };
+    const decoded = decodeHeader(&bytes);
+    try std.testing.expectEqual(@as(u8, 0xfa), @intFromEnum(decoded.type));
+    try std.testing.expectEqual(@as(usize, 3), decoded.length);
+    try std.testing.expectEqual(@as(u31, 9), decoded.stream_id);
+    const known = switch (decoded.type) {
+        .data, .headers, .priority, .rst_stream, .settings => true,
+        .push_promise, .ping, .goaway, .window_update, .continuation => true,
+        _ => false,
+    };
+    try std.testing.expect(!known);
 }
 
 test "settings payload round trips" {

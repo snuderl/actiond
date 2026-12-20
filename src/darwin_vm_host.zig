@@ -12,14 +12,19 @@ pub fn serve(
     defer prepared.deinit(io, allocator);
 
     var stderr_buffer: [512]u8 = undefined;
-    var stderr_writer = std.Io.File.stderr().writer(io, &stderr_buffer);
+    // Streaming, not positional: with stderr redirected to a file, a
+    // positional writer starts at offset 0 and later log lines overwrite it.
+    var stderr_writer = std.Io.File.stderr().writerStreaming(io, &stderr_buffer);
     const stderr = &stderr_writer.interface;
-    try stderr.print("starting actiond VM kernel={s} initramfs={s} runtimes={s} cas_image={s} format_cas_image={}\n", .{
+    const extra_kernel_args = try vm_host.guestKernelArgs(allocator, options);
+    defer allocator.free(extra_kernel_args);
+    try stderr.print("starting actiond VM kernel={s} initramfs={s} runtimes={s} cas_image={s} format_cas_image={} kernel_args={s}\n", .{
         prepared.boot_kernel_path,
         prepared.boot_initramfs_path,
         prepared.assets.runtime_image,
         prepared.cas_image_path,
         prepared.format_cas_image,
+        extra_kernel_args,
     });
     try stderr.flush();
 
@@ -29,6 +34,7 @@ pub fn serve(
         .runtime_image_path = prepared.assets.runtime_image,
         .cas_image_path = prepared.cas_image_path,
         .format_cas_image = prepared.format_cas_image,
+        .extra_kernel_args = extra_kernel_args,
         .memory_mib = options.memory_mib,
         .cpu_count = options.cpus,
         .start_timeout_ms = options.start_timeout_ms,

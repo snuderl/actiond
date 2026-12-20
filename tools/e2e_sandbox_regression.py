@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Verify actiond rejects working directories that escape the action chroot."""
+"""Verify actiond's sandbox behavior over the REAPI wire.
+
+- Working directories that escape the action chroot are rejected as sandbox
+  setup failures (INTERNAL).
+- A program that cannot be exec'd is reported as FAILED_PRECONDITION with an
+  ACTION_EXECUTABLE_UNAVAILABLE ErrorInfo naming the path and errno.
+- The bash runtime's find and xargs are GNU-compatible (-delete, -print0/-0).
+"""
 
 import hashlib
 import pathlib
@@ -11,6 +18,9 @@ import sys
 CAS_METHOD = "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs"
 EXECUTE_METHOD = "/build.bazel.remote.execution.v2.Execution/Execute"
 EXECUTE_RESPONSE_TYPE = b"type.googleapis.com/build.bazel.remote.execution.v2.ExecuteResponse"
+ERROR_INFO_TYPE = b"type.googleapis.com/google.rpc.ErrorInfo"
+FAILED_PRECONDITION = 9
+INTERNAL = 13
 
 
 def varint(value):
@@ -140,8 +150,8 @@ def upload(endpoint, blobs):
             raise RuntimeError("BatchUpdateBlobs rejected a regression blob")
 
 
-def execute(endpoint, action_digest):
-    request = number_field(3, 1) + bytes_field(6, action_digest)
+def execute(endpoint, action_digest, skip_cache_lookup=True):
+    request = (number_field(3, 1) if skip_cache_lookup else b"") + bytes_field(6, action_digest)
     operation = fields(grpc(endpoint, EXECUTE_METHOD, request)[-1])
     if operation.get(3, [0])[-1] != 1:
         raise RuntimeError("Execute returned an incomplete operation")
@@ -158,14 +168,118 @@ def execute(endpoint, action_digest):
 
     response = fields(packed[2][-1])
     status = fields(response.get(3, [b""])[-1])
-    return status.get(1, [0])[-1], response.get(1, [None])[-1]
+    return status.get(1, [0])[-1], response.get(1, [None])[-1], status
 
 
-def command(working_directory, arguments, output_paths=()):
+def error_info(status):
+    """The first google.rpc.ErrorInfo in a decoded Status as (reason, domain, metadata)."""
+    for detail in status.get(3, []):
+        packed = fields(detail)
+        if packed.get(1, [b""])[-1] != ERROR_INFO_TYPE:
+            continue
+        info = fields(packed.get(2, [b""])[-1])
+        metadata = {}
+        for entry in info.get(3, []):
+            entry = fields(entry)
+            metadata[entry.get(1, [b""])[-1].decode()] = entry.get(2, [b""])[-1].decode()
+        return info.get(1, [b""])[-1].decode(), info.get(2, [b""])[-1].decode(), metadata
+    return None
+
+
+def command(working_directory, arguments, output_paths=(), platform=()):
     message = b"".join(bytes_field(1, argument) for argument in arguments)
+    if platform:
+        message += bytes_field(
+            5,
+            b"".join(bytes_field(1, bytes_field(1, name) + bytes_field(2, value)) for name, value in platform),
+        )
     message += bytes_field(6, working_directory)
     message += b"".join(bytes_field(7, path) for path in output_paths)
     return message
+
+
+def elf_with_interpreter(machine, interpreter):
+    """A minimal ELF64 executable whose only program header is PT_INTERP."""
+    interp = interpreter.encode() + b"\0"
+    header = b"\x7fELF" + bytes([2, 1, 1]) + bytes(9)
+    header += struct.pack("<HHIQQQIHHHHHH", 2, machine, 1, 0x400000, 64, 0, 0, 64, 56, 1, 64, 0, 0)
+    program_header = struct.pack("<IIQQQQQQ", 3, 4, 64 + 56, 0, 0, len(interp), len(interp), 1)
+    return header + program_header + interp
+
+
+# Scenarios whose program cannot be exec'd: argv, expected errno, cause, path
+# and interpreter in the ErrorInfo metadata.
+EXEC_FAILURES = (
+    ("missing-absolute", ("/usr/bin/gcc", "-c", "x.c"), (), "ENOENT", "executable", "/usr/bin/gcc", None),
+    ("missing-on-path", ("gcc", "--version"), (), "ENOENT", "executable", "gcc", None),
+    ("not-executable", ("/workspace/plain",), (), "EACCES", "executable", "/workspace/plain", None),
+    ("unknown-format", ("/workspace/garbage",), (), "ENOEXEC", "executable", "/workspace/garbage", None),
+    (
+        "missing-elf-interpreter",
+        ("/workspace/dynamic",),
+        (),
+        "ENOENT",
+        "elf_interpreter",
+        "/workspace/dynamic",
+        "/nonexistent/ld-actiond.so.1",
+    ),
+    (
+        "missing-script-interpreter",
+        ("/workspace/script",),
+        (),
+        "ENOENT",
+        "script_interpreter",
+        "/workspace/script",
+        "/nonexistent/python3",
+    ),
+    # A persistent worker whose executable is missing: the worker spawn fails
+    # the same way, and the cold-path fallback reports it.
+    (
+        "missing-worker-executable",
+        ("/usr/bin/kotlinc-missing", "--flagfile=worker.params"),
+        (("persistentWorkerKey", "ab" * 32),),
+        "ENOENT",
+        "executable",
+        "/usr/bin/kotlinc-missing",
+        None,
+    ),
+    # requires-bash=none mounts no shell even if the server defaults to bash.
+    ("requires-bash-none", ("/bin/bash", "-c", "true"), (("requires-bash", "none"),), "ENOENT", "executable", "/bin/bash", None),
+)
+
+FINDUTILS_SCRIPT = r"""
+set -euo pipefail
+cd "$(mktemp -d)"
+mkdir -p d/sub "d/with space"
+: > d/a.x; : > d/sub/b.x; : > d/keep.y; : > "d/with space/c.y"
+find d -name '*.x' -delete
+test ! -e d/a.x
+test ! -e d/sub/b.x
+test -e d/keep.y
+names="$(find d -type f -print0 | xargs -0 -n1 basename | sort | tr '\n' ,)"
+test "${names}" = "c.y,keep.y,"
+"""
+
+
+def check_exec_failure(name, status, result, expected):
+    errno, cause, path, interpreter = expected
+    code = status.get(1, [0])[-1]
+    if code != FAILED_PRECONDITION or result is not None:
+        raise RuntimeError(f"{name}: expected FAILED_PRECONDITION without a result, got code {code}")
+    message = status.get(2, [b""])[-1].decode()
+    if not message.startswith(f"cannot execute {path}: {errno}"):
+        raise RuntimeError(f"{name}: unexpected message {message!r}")
+    info = error_info(status)
+    if info is None:
+        raise RuntimeError(f"{name}: no ErrorInfo detail")
+    reason, domain, metadata = info
+    if (reason, domain) != ("ACTION_EXECUTABLE_UNAVAILABLE", "actiond"):
+        raise RuntimeError(f"{name}: unexpected ErrorInfo {reason}/{domain}")
+    want = {"path": path, "errno": errno, "cause": cause}
+    if interpreter is not None:
+        want["interpreter"] = interpreter
+    if metadata != want:
+        raise RuntimeError(f"{name}: ErrorInfo metadata {metadata} != {want}")
 
 
 def main():
@@ -173,67 +287,110 @@ def main():
         raise SystemExit("usage: e2e_sandbox_regression.py <host:port> <linux-action-tool>")
     endpoint = sys.argv[1]
     executable = pathlib.Path(sys.argv[2]).read_bytes()
+    if executable[:4] != b"\x7fELF":
+        raise SystemExit("the action tool is not an ELF binary")
+    machine = struct.unpack_from("<H", executable, 18)[0]
     executable_digest = digest(executable)
 
     attacks = (
         ("proc-init-escape", "/proc/1/root/cas"),
         ("proc-self-escape", "/proc/self/cwd/cas"),
     )
-    file_node = bytes_field(1, "tool") + bytes_field(2, executable_digest) + number_field(4, 1)
-    directory = bytes_field(1, file_node)
+    extra_files = (
+        ("dynamic", elf_with_interpreter(machine, "/nonexistent/ld-actiond.so.1"), True),
+        ("garbage", b"this is not a program\n", True),
+        ("plain", b"#!/bin/sh\nexit 0\n", False),
+        ("script", b"#!/nonexistent/python3\nprint(1)\n", True),
+    )
+    blobs = [(executable_digest, executable)]
+    file_nodes = []
+    for name, data, is_executable in extra_files:
+        file_digest = digest(data)
+        blobs.append((file_digest, data))
+        file_nodes.append((name, file_digest, is_executable))
+    file_nodes.append(("tool", executable_digest, True))
+    directory = b"".join(
+        bytes_field(1, bytes_field(1, name) + bytes_field(2, file_digest) + (number_field(4, 1) if is_executable else b""))
+        for name, file_digest, is_executable in sorted(file_nodes)
+    )
     for name, target in attacks:
         directory += bytes_field(3, bytes_field(1, name) + bytes_field(2, target))
     directory_digest = digest(directory)
+    blobs.append((directory_digest, directory))
 
     scenarios = [
-        (name, command(name, ("/workspace/tool",)), None)
+        (name, command(name, ("/workspace/tool",)), ("setup-failure",))
         for name, _ in attacks
     ]
     scenarios.append(
         (
             "staged-output-parent",
             command("sub", ("/workspace/tool", "--out-file", "out"), ("sub/out",)),
-            "sub/out",
+            ("output", "sub/out"),
+        )
+    )
+    for name, arguments, platform, *expected in EXEC_FAILURES:
+        scenarios.append((name, command("", arguments, platform=platform), ("exec-failure", *expected)))
+    scenarios.append(
+        (
+            "gnu-findutils",
+            command("", ("/bin/bash", "-c", FINDUTILS_SCRIPT), platform=(("requires-bash", ""),)),
+            ("success",),
         )
     )
 
-    blobs = [(executable_digest, executable), (directory_digest, directory)]
     actions = []
-    for name, command_bytes, output_path in scenarios:
+    for name, command_bytes, expectation in scenarios:
         command_digest = digest(command_bytes)
-        action = bytes_field(1, command_digest) + bytes_field(2, directory_digest) + number_field(7, 1)
+        action = bytes_field(1, command_digest) + bytes_field(2, directory_digest)
+        # Exec-failure actions stay cacheable, so a cached failure would show up.
+        if expectation[0] != "exec-failure":
+            action += number_field(7, 1)
         action_digest = digest(action)
         blobs.extend(((command_digest, command_bytes), (action_digest, action)))
-        actions.append((name, action_digest, output_path))
+        actions.append((name, action_digest, expectation))
     upload(endpoint, blobs)
 
-    for name, action_digest, output_path in actions:
-        status, result = execute(endpoint, action_digest)
-        if output_path is None:
-            if status != 13 or result is not None:
+    for name, action_digest, expectation in actions:
+        code, result, status = execute(endpoint, action_digest)
+        kind = expectation[0]
+        if kind == "setup-failure":
+            if code != INTERNAL or result is not None:
                 raise RuntimeError("working directory escaped its chroot: " + name)
+            if error_info(status) is not None:
+                raise RuntimeError("sandbox setup failure carried an exec-failure ErrorInfo: " + name)
+            continue
+        if kind == "exec-failure":
+            check_exec_failure(name, status, result, expectation[1:])
+            # Never cached: a second Execute must run (and fail) again, not hit the ActionCache.
+            again_code, again_result, _ = execute(endpoint, action_digest, skip_cache_lookup=False)
+            if again_code != FAILED_PRECONDITION or again_result is not None:
+                raise RuntimeError(f"{name}: exec failure was served from the ActionCache")
             continue
 
-        if status != 0 or result is None:
-            raise RuntimeError("benign staged working directory failed")
+        if code != 0 or result is None:
+            raise RuntimeError(f"{name}: Execute failed with status {code}")
         action_result = fields(result)
-        if action_result.get(4, [0])[-1] != 0:
-            raise RuntimeError("benign staged working directory returned a failed action")
-        outputs = [fields(output) for output in action_result.get(2, [])]
-        if not any(
-            output.get(1, [b""])[-1] == output_path.encode()
-            and 2 in output
-            and fields(output[2][-1]).get(2, [0])[-1] > 0
-            for output in outputs
-        ):
-            raise RuntimeError("benign staged working directory did not produce its declared output")
+        exit_code = action_result.get(4, [0])[-1]
+        if exit_code != 0:
+            raise RuntimeError(f"{name}: action exited with {exit_code} (see the actiond log for stderr)")
+        if kind == "output":
+            output_path = expectation[1]
+            outputs = [fields(output) for output in action_result.get(2, [])]
+            if not any(
+                output.get(1, [b""])[-1] == output_path.encode()
+                and 2 in output
+                and fields(output[2][-1]).get(2, [0])[-1] > 0
+                for output in outputs
+            ):
+                raise RuntimeError("benign staged working directory did not produce its declared output")
 
-    print("sandbox working-directory escape regressions passed")
+    print("sandbox regressions passed: chroot escapes, exec failures, GNU findutils")
 
 
 if __name__ == "__main__":
     try:
         main()
     except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as error:
-        print("sandbox working-directory regression failed: " + str(error), file=sys.stderr)
+        print("sandbox regression failed: " + str(error), file=sys.stderr)
         raise SystemExit(1)

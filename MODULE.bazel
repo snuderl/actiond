@@ -27,6 +27,19 @@ http_archive(
     urls = ["https://www.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v1.47.4/e2fsprogs-1.47.4.tar.xz"],
 )
 
+http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
+
+# Mozilla's root CA certificates as published by curl (extracted from NSS).
+# Embedded in actiond for upstream TLS on Linux guests, which have no CA files.
+# To update: pick a dated release from https://curl.se/docs/caextract.html and
+# take its sha256 from the matching .sha256 file.
+http_file(
+    name = "mozilla_cacert",
+    downloaded_file_path = "cacert.pem",
+    sha256 = "e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12",
+    urls = ["https://curl.se/ca/cacert-2026-12-03.pem"],
+)
+
 archive_override(
     module_name = "linux.bzl",
     integrity = "sha256-2gveHVEG4EE5x3N4kDnUftB7ed/6RRFslFwDquObqRg=",
@@ -194,6 +207,9 @@ shell_deb_runtime(
     coreutils_sha256 = "6572292ee74bb6a7efa88f05d0d0a7a5c696bae0ae341a438b983ae7775c9d47",
     coreutils_strip_prefix = "coreutils-0.1.0-aarch64-unknown-linux-musl",
     coreutils_url = "https://github.com/uutils/coreutils/releases/download/0.1.0/coreutils-0.1.0-aarch64-unknown-linux-musl.tar.gz",
+    findutils_sha256 = "667554a89d7961ebfa46325bb68795e4107b1a3bc4552657ef51408ae056acea",
+    findutils_strip_prefix = "findutils-aarch64-unknown-linux-musl",
+    findutils_url = "https://github.com/uutils/findutils/releases/download/0.11.0/findutils-aarch64-unknown-linux-musl.tar.xz",
     shell = "bash",
     urls = [
         "https://snapshot.ubuntu.com/ubuntu/20260614T000000Z/pool/universe/b/bash/bash-static_5.1-6ubuntu1_arm64.deb",
@@ -211,6 +227,9 @@ shell_deb_runtime(
     coreutils_sha256 = "463648347b1fc337414a864bda960c9cbd1bd4a540f344c010ff5bb35199e6d7",
     coreutils_strip_prefix = "coreutils-0.1.0-x86_64-unknown-linux-musl",
     coreutils_url = "https://github.com/uutils/coreutils/releases/download/0.1.0/coreutils-0.1.0-x86_64-unknown-linux-musl.tar.gz",
+    findutils_sha256 = "e27232099ede5166efe22c5c84a3880ac7278a56ce46a51a732d647eae846bdb",
+    findutils_strip_prefix = "findutils-x86_64-unknown-linux-musl",
+    findutils_url = "https://github.com/uutils/findutils/releases/download/0.11.0/findutils-x86_64-unknown-linux-musl.tar.xz",
     shell = "bash",
     urls = [
         "https://snapshot.ubuntu.com/ubuntu/20260614T000000Z/pool/universe/b/bash/bash-static_5.1-6ubuntu1_amd64.deb",

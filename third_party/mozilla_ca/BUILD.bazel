@@ -1,0 +1,29 @@
+load("@bazel_skylib//rules:copy_file.bzl", "copy_file")
+load("@bazel_skylib//rules:write_file.bzl", "write_file")
+load("@rules_zig//zig:defs.bzl", "zig_library")
+
+# Mozilla root certificates (@mozilla_cacert, pinned in MODULE.bazel) as a Zig
+# module: `@import("actiond_mozilla_ca").pem`. The PEM is copied next to the
+# generated source so @embedFile can resolve it.
+copy_file(
+    name = "cacert_pem",
+    src = "@mozilla_cacert//file",
+    out = "cacert.pem",
+)
+
+write_file(
+    name = "mozilla_ca_source",
+    out = "mozilla_ca.zig",
+    content = [
+        "//! Mozilla root CA certificates in PEM form, from curl's cacert.pem.",
+        "pub const pem = @embedFile(\"cacert.pem\");",
+    ],
+)
+
+zig_library(
+    name = "mozilla_ca",
+    extra_srcs = [":cacert_pem"],
+    import_name = "actiond_mozilla_ca",
+    main = ":mozilla_ca_source",
+    visibility = ["//src:__pkg__"],
+)

@@ -2,12 +2,22 @@ const builtin = @import("builtin");
 const std = @import("std");
 const action_cache = @import("action_cache.zig");
 const action_executor = @import("action_executor.zig");
+const blob_fetch = @import("blob_fetch.zig");
 const bytestream_service = @import("bytestream_service.zig");
 const cas = @import("cas.zig");
 const control_protocol = @import("control_protocol.zig");
+const egress = @import("egress.zig");
+const execution_service = @import("execution_service.zig");
 const grpc_http2_server = @import("grpc_http2_server.zig");
+const guest_upstream = @import("guest_upstream.zig");
+const input_prefetch = @import("input_prefetch.zig");
 const persistent_worker = @import("persistent_worker.zig");
 const reapi_dispatch = @import("reapi_dispatch.zig");
+const remote_execute = @import("remote_execute.zig");
+const routing_policy = @import("routing_policy.zig");
+const runtime_defaults = @import("runtime_defaults.zig");
+const scheduler = @import("scheduler.zig");
+const slot_pool = @import("slot_pool.zig");
 const staged_cas_index = @import("staged_cas_index.zig");
 const vsock = @import("vsock.zig");
 
@@ -24,17 +34,17 @@ pub const guest_worker_root_path = "/work/" ++ guest_worker_root_name;
 
 /// The running guest's pool, for the stats control method.
 var guest_worker_pool: ?*persistent_worker.Pool = null;
+/// The running guest's upstream tunnel, for the upstream control methods.
+var guest_egress: ?*egress.Tunnel = null;
 
 /// Budget from the guest's own memory and vCPU count, overridable with
 /// `actiond.persistent_workers=<N>` on the kernel command line (0 disables).
-fn guestWorkerConfig(io: std.Io) !persistent_worker.Config {
+fn guestWorkerConfig(io: std.Io, cmdline: []const u8) !persistent_worker.Config {
     var meminfo_buffer: [8192]u8 = undefined;
     const meminfo = std.Io.Dir.cwd().readFile(io, "/proc/meminfo", &meminfo_buffer) catch "";
     const memory_mib = memTotalMib(meminfo) orelse 0;
     const cpu_count = std.Thread.getCpuCount() catch 1;
     const fallback = persistent_worker.Config.fromResources(memory_mib, cpu_count);
-    var cmdline_buffer: [4096]u8 = undefined;
-    const cmdline = std.Io.Dir.cwd().readFile(io, "/proc/cmdline", &cmdline_buffer) catch "";
     return persistent_worker.Config.fromCmdline(cmdline, fallback);
 }
 
@@ -71,10 +81,18 @@ pub fn run(io: std.Io) !void {
     var cas_presence_index = staged_cas_index.Index{};
     defer cas_presence_index.deinit(io, allocator);
 
+    var cmdline_buffer: [4096]u8 = undefined;
+    const cmdline = std.Io.Dir.cwd().readFile(io, "/proc/cmdline", &cmdline_buffer) catch "";
+    const defaults = try runtime_defaults.RuntimeDefaults.fromCmdline(cmdline);
+    logGuestInfo(io, "linux-actiond guest runtime defaults libc={s} shell={s}\n", .{
+        defaults.libc orelse "none",
+        defaults.shell orelse "none",
+    });
+
     try work_dir.createDirPath(io, guest_worker_root_name);
     var worker_pool_host = action_executor.WorkerPoolHost{ .io = io, .allocator = allocator };
     var worker_pool = persistent_worker.Pool.init(
-        try guestWorkerConfig(io),
+        try guestWorkerConfig(io, cmdline),
         &worker_pool_host,
         action_executor.destroyPoolWorker,
     );
@@ -85,6 +103,7 @@ pub fn run(io: std.Io) !void {
     const execution_options = try action_executor.prepareExecuteOptions(io, allocator, cas.Store.initReady(cas_dir), .{
         .allow_kvm = true,
         .runtime_root_path = "/runtimes",
+        .runtime_defaults = defaults,
         .cas_blob_root_path = guest_cas_blob_root_path,
         .actiondfs_stage_root_path = guest_actiondfs_stage_root_path,
         .staged_cas_index = &cas_presence_index,
@@ -92,19 +111,34 @@ pub fn run(io: std.Io) !void {
         .worker_root_path = guest_worker_root_path,
     });
 
-    const server: reapi_dispatch.Server = .{
+    // Idle until `server.upstream` is set.
+    var blob_fetcher = blob_fetch.Fetcher.init(allocator, cas.Store.initReady(cas_dir), &cas_presence_index, .{});
+    defer blob_fetcher.deinit(io);
+    var input_memo = input_prefetch.Memo.init(allocator);
+    defer input_memo.deinit();
+
+    var server: reapi_dispatch.Server = .{
         .store = cas.Store.initReady(cas_dir),
         .action_cache_store = action_cache.Store.initReady(ac_dir),
         .cas_presence_index = &cas_presence_index,
         .work_root = action_work_dir,
         .execution_options = execution_options.options,
+        .blob_fetcher = &blob_fetcher,
+        .input_memo = &input_memo,
     };
+    // Upstream tunnel: `guest_egress.?.dialer()` reaches the host's `--upstream`
+    // once the host sends ConfigureUpstream.
+    var egress_tunnel: egress.Tunnel = .{};
+    guest_egress = &egress_tunnel;
+    const egress_thread = try std.Thread.spawn(.{}, egress.listenThread, .{ io, &egress_tunnel });
+    egress_thread.detach();
+    wireHybridExecution(io, allocator, &server);
 
     const listener = try vsock.listen(vsock.control_port);
     defer listener.close();
 
     var buffer: [256]u8 = undefined;
-    var stderr_writer = std.Io.File.stderr().writer(io, &buffer);
+    var stderr_writer = std.Io.File.stderr().writerStreaming(io, &buffer);
     const stderr = &stderr_writer.interface;
     stderr.print("linux-actiond guest worker listening on vsock:{d}\n", .{vsock.control_port}) catch {};
     stderr.flush() catch {};
@@ -123,6 +157,92 @@ pub fn run(io: std.Io) !void {
         thread.detach();
     }
 }
+
+/// Sets `server.upstream` and `server.scheduler` once the egress tunnel,
+/// upstream client and scheduler exist (hybrid tasks 1.2, 1.7, 3.x, 4.x).
+/// The scheduler is on with `actiond.scheduler=1` on the kernel command line
+/// (`serve-vm --scheduler=on`); otherwise Execute runs on the stream's own
+/// task exactly as before. Its routing policy, local slots, spill thresholds
+/// and upload memo TTL come from `scheduler.CmdlineOptions`. The remote
+/// backend exists only when `server.upstream` is set; without it everything
+/// runs locally, throttled by the slots. Setting `server.upstream` alone
+/// turns on the cache read-through (tasks 2.1-2.5); its fetcher and memo are
+/// wired in `run`. `server.upstream` must be set before the scheduler's
+/// backends are built so scheduled Executes pre-fetch inputs.
+fn wireHybridExecution(io: std.Io, allocator: std.mem.Allocator, server: *reapi_dispatch.Server) void {
+    var cmdline_buffer: [4096]u8 = undefined;
+    const cmdline = std.Io.Dir.cwd().readFile(io, "/proc/cmdline", &cmdline_buffer) catch "";
+    // Upstream cache read-through (`actiond.upstream=` from serve-vm --upstream).
+    if (guest_egress) |tunnel| server.upstream = guest_upstream.wireGuest(io, allocator, cmdline, tunnel.dialer());
+
+    if (!scheduler.enabledByCmdline(cmdline)) return;
+    const work_root = server.work_root orelse return;
+    const options = scheduler.CmdlineOptions.parse(cmdline);
+
+    guest_routing_policy = options.policy(allocator) catch |err| policy: {
+        logGuestInfo(io, "linux-actiond guest routing policy unusable ({s}); using the default\n", .{@errorName(err)});
+        var fallback = routing_policy.Policy.default();
+        fallback.mode = options.execution_mode;
+        break :policy fallback;
+    };
+    const slots = options.slotCount(std.Thread.getCpuCount() catch 1);
+    guest_slot_pool = slot_pool.Pool.init(allocator, slots);
+    guest_policy_router = .{
+        .policy = &guest_routing_policy,
+        .blob_store = server.store,
+        .upstream = server.upstream,
+        .worker_pool = guest_worker_pool,
+    };
+    guest_local_backend = .{ .executor = .{
+        .blob_store = server.store,
+        .result_store = server.action_cache_store,
+        .work_root = work_root,
+        .options = server.execution_options,
+        .upstream = server.upstream,
+        .blob_fetcher = server.blob_fetcher,
+        .input_memo = server.input_memo,
+    } };
+    const remote: ?scheduler.Backend = if (server.upstream) |up| remote: {
+        guest_remote_backend = remote_execute.RemoteBackend.init(allocator, .{
+            .upstream = up.*,
+            .blob_store = server.store,
+            .result_store = server.action_cache_store,
+            .memo_ttl_ns = options.memoTtlNs(),
+        });
+        guest_remote_enabled = true;
+        break :remote guest_remote_backend.backend();
+    } else null;
+    const spill = options.spill(slots);
+    guest_scheduler = scheduler.Scheduler.init(allocator, .{
+        .local = guest_local_backend.backend(),
+        .remote = remote,
+        .slots = &guest_slot_pool,
+        .upstream = server.upstream,
+        .spill = spill,
+        .router = guest_policy_router.router(),
+        .result_store = server.action_cache_store,
+    });
+    server.scheduler = &guest_scheduler;
+    guest_scheduler_enabled = true;
+    logGuestInfo(io, "linux-actiond guest execution scheduler enabled: {s}, {d} local slots, remote {s}, spill after {d} ms or {d} queued\n", .{
+        guest_routing_policy.mode.name(),
+        slots,
+        if (remote != null) "on" else "off",
+        spill.max_queue_wait_ns / std.time.ns_per_ms,
+        spill.max_queue_depth,
+    });
+}
+
+/// Live for the guest's lifetime once `wireHybridExecution` enables them.
+var guest_local_backend: scheduler.LocalBackend = undefined;
+var guest_remote_backend: remote_execute.RemoteBackend = undefined;
+var guest_remote_enabled: bool = false;
+var guest_routing_policy: routing_policy.Policy = undefined;
+var guest_policy_router: scheduler.PolicyRouter = undefined;
+var guest_slot_pool: slot_pool.Pool = undefined;
+var guest_scheduler: scheduler.Scheduler = undefined;
+/// Set once `guest_scheduler` is initialised; read by the stats call.
+var guest_scheduler_enabled: bool = false;
 
 fn grpcListenerThread(
     io: std.Io,
@@ -169,7 +289,7 @@ fn grpcConnectionTask(
 
 fn logGuestError(io: std.Io, message: []const u8, err: anyerror) void {
     var buffer: [256]u8 = undefined;
-    var stderr_writer = std.Io.File.stderr().writer(io, &buffer);
+    var stderr_writer = std.Io.File.stderr().writerStreaming(io, &buffer);
     const stderr = &stderr_writer.interface;
     stderr.print("{s}: {s}\n", .{ message, @errorName(err) }) catch {};
     stderr.flush() catch {};
@@ -177,7 +297,7 @@ fn logGuestError(io: std.Io, message: []const u8, err: anyerror) void {
 
 fn logGuestInfo(io: std.Io, comptime fmt: []const u8, args: anytype) void {
     var buffer: [256]u8 = undefined;
-    var stderr_writer = std.Io.File.stderr().writer(io, &buffer);
+    var stderr_writer = std.Io.File.stderr().writerStreaming(io, &buffer);
     const stderr = &stderr_writer.interface;
     stderr.print(fmt, args) catch {};
     stderr.flush() catch {};
@@ -191,7 +311,7 @@ fn connectionThread(
     defer connection.close();
     handleConnection(io, allocator, connection) catch |err| {
         var buffer: [256]u8 = undefined;
-        var stderr_writer = std.Io.File.stderr().writer(io, &buffer);
+        var stderr_writer = std.Io.File.stderr().writerStreaming(io, &buffer);
         const stderr = &stderr_writer.interface;
         stderr.print("linux-actiond guest worker connection failed: {s}\n", .{@errorName(err)}) catch {};
         stderr.flush() catch {};
@@ -254,16 +374,74 @@ pub fn dispatchControlRequest(
         if (request.body.len != 0) return error.InvalidCallKind;
         return try readActiondfsStats(io, allocator);
     }
+    if (request.kind == .unary and std.mem.eql(u8, request.method, control_protocol.configure_upstream_method)) {
+        const config = try control_protocol.decodeUpstreamConfig(request.body);
+        const tunnel = guest_egress orelse return error.EgressUnavailable;
+        try tunnel.configure(io, config);
+        guest_upstream.onGuestConfigured(io);
+        logGuestInfo(io, "linux-actiond guest upstream tunnel configured for {s}:{d}\n", .{ config.host, config.port });
+        return try allocator.alloc(u8, 0);
+    }
+    if (request.kind == .unary and std.mem.eql(u8, request.method, control_protocol.sync_method)) {
+        if (request.body.len != 0) return error.InvalidCallKind;
+        if (comptime builtin.os.tag == .linux) syncAndFreezeCas();
+        return try allocator.alloc(u8, 0);
+    }
+    if (request.kind == .unary and std.mem.eql(u8, request.method, control_protocol.egress_echo_method)) {
+        const tunnel = guest_egress orelse return error.EgressUnavailable;
+        return try egress.echo(io, allocator, tunnel.dialer(), request.body);
+    }
 
     return error.UnsupportedMethod;
 }
 
-fn readActiondfsStats(io: std.Io, allocator: std.mem.Allocator) ![]u8 {
-    var file = try std.Io.Dir.cwd().openFile(io, "/proc/actiondfs_stats", .{});
-    defer file.close(io);
+/// For the Sync control method, sent right before the host stops the VM:
+/// writes everything back, then freezes the CAS filesystem (FIFREEZE) so
+/// actions still finishing cannot leave entries or blobs half-written after
+/// the flush. Without the freeze (e.g. /cas not a frozen-capable mount) the
+/// sync alone still covers everything written so far.
+fn syncAndFreezeCas() void {
+    const linux = std.os.linux;
+    linux.sync();
+    const fd_rc = linux.open(guest_cas_root_path, .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) {
+        std.log.warn("Sync: open {s} failed: {t}", .{ guest_cas_root_path, linux.errno(fd_rc) });
+        return;
+    }
+    const fd: linux.fd_t = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+    const fifreeze: u32 = 0xC0045877; // _IOWR('X', 119, int)
+    const errno = linux.errno(linux.ioctl(fd, fifreeze, 0));
+    if (errno != .SUCCESS) std.log.warn("Sync: freezing {s} failed: {t}", .{ guest_cas_root_path, errno });
+}
 
+const actiondfs_proc_stats_path = "/proc/actiondfs_stats";
+
+fn readActiondfsStats(io: std.Io, allocator: std.mem.Allocator) ![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(allocator);
+
+    // The proc file exists only in kernels built with
+    // `--config=executor_timing_logs`; the scheduler, remote and upstream
+    // counters below are reported either way.
+    appendProcFile(io, allocator, actiondfs_proc_stats_path, &out) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
+    try cas.appendPutFileStats(allocator, &out);
+    try bytestream_service.appendStats(allocator, &out);
+    try grpc_http2_server.appendStats(allocator, &out);
+    try execution_service.appendStats(allocator, &out);
+    if (guest_worker_pool) |pool| try pool.appendStats(io, allocator, &out);
+    if (guest_scheduler_enabled) try guest_scheduler.appendStats(io, allocator, &out);
+    if (guest_remote_enabled) try guest_remote_backend.appendStats(io, allocator, &out);
+    try guest_upstream.appendGuestStats(allocator, &out);
+    return try out.toOwnedSlice(allocator);
+}
+
+fn appendProcFile(io: std.Io, allocator: std.mem.Allocator, path: []const u8, out: *std.ArrayListUnmanaged(u8)) !void {
+    var file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
 
     var buffer: [4096]u8 = undefined;
     while (true) {
@@ -272,11 +450,6 @@ fn readActiondfsStats(io: std.Io, allocator: std.mem.Allocator) ![]u8 {
         try out.appendSlice(allocator, buffer[0..n]);
         if (out.items.len > 1024 * 1024) return error.MessageTooLarge;
     }
-    try cas.appendPutFileStats(allocator, &out);
-    try bytestream_service.appendStats(allocator, &out);
-    try grpc_http2_server.appendStats(allocator, &out);
-    if (guest_worker_pool) |pool| try pool.appendStats(io, allocator, &out);
-    return try out.toOwnedSlice(allocator);
 }
 
 test "guest worker reads MemTotal from /proc/meminfo" {
@@ -323,6 +496,80 @@ test "guest worker rejects malformed actiondfs stats requests before touching pr
         .kind = .unary,
         .method = control_protocol.actiondfs_stats_method,
         .body = "unexpected",
+    }));
+}
+
+test "guest worker reports stats without the actiondfs proc file" {
+    // Kernels built without actiondfs stats have no proc file (neither has
+    // the test host); the call must still report the other counters.
+    if (std.Io.Dir.cwd().access(std.testing.io, actiondfs_proc_stats_path, .{})) |_| return error.SkipZigTest else |_| {}
+    const response = try dispatchControlRequest(std.testing.io, std.testing.allocator, .{
+        .kind = .unary,
+        .method = control_protocol.actiondfs_stats_method,
+        .body = "",
+    });
+    defer std.testing.allocator.free(response);
+    try std.testing.expect(std.mem.indexOf(u8, response, "execution_runs ") != null);
+}
+
+test "guest worker answers Sync with an empty body and rejects a body" {
+    const response = try dispatchControlRequest(std.testing.io, std.testing.allocator, .{
+        .kind = .unary,
+        .method = control_protocol.sync_method,
+        .body = "",
+    });
+    defer std.testing.allocator.free(response);
+    try std.testing.expectEqualStrings("", response);
+    try std.testing.expectError(error.InvalidCallKind, dispatchControlRequest(std.testing.io, std.testing.allocator, .{
+        .kind = .unary,
+        .method = control_protocol.sync_method,
+        .body = "x",
+    }));
+}
+
+test "guest worker validates ConfigureUpstream before touching the tunnel" {
+    try std.testing.expectError(error.InvalidUpstreamConfig, dispatchControlRequest(std.testing.io, std.testing.allocator, .{
+        .kind = .unary,
+        .method = control_protocol.configure_upstream_method,
+        .body = "x",
+    }));
+    var body_buffer: [control_protocol.max_upstream_config_len]u8 = undefined;
+    const body = try control_protocol.encodeUpstreamConfig(&body_buffer, .{ .host = "remote.buildbuddy.io", .port = 443 });
+    try std.testing.expectError(error.EgressUnavailable, dispatchControlRequest(std.testing.io, std.testing.allocator, .{
+        .kind = .unary,
+        .method = control_protocol.configure_upstream_method,
+        .body = body,
+    }));
+}
+
+test "guest worker configures the upstream tunnel and echoes through it" {
+    var tunnel: egress.Tunnel = .{ .pool_wait_ms = 0 };
+    defer tunnel.deinit(std.testing.io);
+    guest_egress = &tunnel;
+    defer guest_egress = null;
+
+    // No upstream yet: the echo fails cleanly instead of hanging.
+    try std.testing.expectError(error.UpstreamNotConfigured, dispatchControlRequest(std.testing.io, std.testing.allocator, .{
+        .kind = .unary,
+        .method = control_protocol.egress_echo_method,
+        .body = "ping",
+    }));
+
+    var body_buffer: [control_protocol.max_upstream_config_len]u8 = undefined;
+    const body = try control_protocol.encodeUpstreamConfig(&body_buffer, .{ .host = "remote.buildbuddy.io", .port = 443 });
+    const response = try dispatchControlRequest(std.testing.io, std.testing.allocator, .{
+        .kind = .unary,
+        .method = control_protocol.configure_upstream_method,
+        .body = body,
+    });
+    defer std.testing.allocator.free(response);
+    try std.testing.expectEqualStrings("", response);
+    try std.testing.expectEqualStrings("remote.buildbuddy.io", tunnel.endpoint(std.testing.io).?.host());
+    // Configured but no host connections pooled: the echo reports it.
+    try std.testing.expectError(error.TunnelUnavailable, dispatchControlRequest(std.testing.io, std.testing.allocator, .{
+        .kind = .unary,
+        .method = control_protocol.egress_echo_method,
+        .body = "ping",
     }));
 }
 

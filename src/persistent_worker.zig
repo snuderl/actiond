@@ -21,6 +21,8 @@ pub const multiplex_capacity_property = "actiond.worker_multiplex_capacity";
 /// remote executors, so this is decided here by the worker's startup argv.
 pub const multiplex_sandboxing_tools = [_][]const u8{
     "rules_kotlin+/src/main/kotlin/build",
+    // Newer rules_kotlin builds the same builder here.
+    "rules_kotlin+/src/main/kotlin/io/bazel/kotlin/builder/cmd/build",
     "JavaBuilder",
     // rules_detekt's wrapper (and forks of it) serve concurrent requests with
     // cwd-relative paths, which is all the shared-execroot forest needs.
@@ -138,10 +140,12 @@ pub const Plan = struct {
         if (command.arguments.len < 2) return null;
         if (flagfilePath(command.arguments[0]) != null) return null;
 
+        // `defer`, not `errdefer`: the cold-path `return null` below must free
+        // these too. After `toOwnedSlice` the lists are empty.
         var startup: std.ArrayListUnmanaged([]const u8) = .empty;
-        errdefer startup.deinit(allocator);
+        defer startup.deinit(allocator);
         var flagfiles: std.ArrayListUnmanaged([]const u8) = .empty;
-        errdefer flagfiles.deinit(allocator);
+        defer flagfiles.deinit(allocator);
         for (command.arguments) |arg| {
             if (flagfilePath(arg) != null) {
                 try flagfiles.append(allocator, arg);
@@ -153,21 +157,29 @@ pub const Plan = struct {
         try startup.append(allocator, persistent_worker_flag);
 
         const libc = platformProperty(platform, "libc") orelse "";
-        const shell: []const u8 = if (platformProperty(platform, "requires-bash") != null) "bash" else "";
+        // `requires-bash=none` mounts no shell, so it must not share bash's pool.
+        const shell: []const u8 = if (platformProperty(platform, "requires-bash")) |value|
+            (if (value.len == 0) "bash" else value)
+        else
+            "";
         const pool_key = try std.fmt.allocPrint(allocator, "{s}:{s}:{s}", .{ key, libc, shell });
         errdefer allocator.free(pool_key);
+        const multiplex = protocol == .proto and multiplexSupported(startup.items, platformProperty(platform, multiplex_property));
+        const startup_args = try startup.toOwnedSlice(allocator);
+        errdefer allocator.free(startup_args);
+        const flagfile_args = try flagfiles.toOwnedSlice(allocator);
 
         return .{
             .key = key,
             .protocol = protocol,
             .pool_key = pool_key,
-            .multiplex = protocol == .proto and multiplexSupported(startup.items, platformProperty(platform, multiplex_property)),
+            .multiplex = multiplex,
             .multiplex_capacity = if (platformProperty(platform, multiplex_capacity_property)) |value|
                 std.fmt.parseInt(u32, value, 10) catch null
             else
                 null,
-            .startup_args = try startup.toOwnedSlice(allocator),
-            .flagfile_args = try flagfiles.toOwnedSlice(allocator),
+            .startup_args = startup_args,
+            .flagfile_args = flagfile_args,
         };
     }
 };
@@ -205,8 +217,12 @@ pub fn expandRequestArguments(
     literal_flagfiles: bool,
 ) ![][]u8 {
     var out: std.ArrayListUnmanaged([]u8) = .empty;
-    errdefer freeArguments(allocator, out.items);
-    errdefer out.deinit(allocator);
+    // One errdefer: the arguments must be freed before the list that holds
+    // them (separate errdefers would run in reverse order).
+    errdefer {
+        freeArguments(allocator, out.items);
+        out.deinit(allocator);
+    }
     for (flagfile_args) |arg| {
         if (!literal_flagfiles) {
             if (flagfilePath(arg)) |path| {
@@ -233,7 +249,9 @@ fn expandArgument(
     depth: usize,
 ) !void {
     if (!std.mem.startsWith(u8, arg, "@") or std.mem.startsWith(u8, arg, "@@")) {
-        try out.append(allocator, try allocator.dupe(u8, arg));
+        const copy = try allocator.dupe(u8, arg);
+        errdefer allocator.free(copy);
+        try out.append(allocator, copy);
         return;
     }
     if (depth >= max_flagfile_depth) return error.FlagfileTooDeep;
@@ -479,6 +497,9 @@ pub const Stats = struct {
     fallbacks: u64 = 0,
     waits: u64 = 0,
     over_budget: u64 = 0,
+    /// Requests a multiplex worker's forest refused because they conflicted
+    /// with its in-flight requests (another worktree's tree or outputs).
+    forest_conflicts: u64 = 0,
 };
 
 /// Process-agnostic bookkeeping for warm workers. The executor attaches the
@@ -564,6 +585,22 @@ pub const Pool = struct {
         capacity: u32,
         cancellation: ?*const std.atomic.Value(bool),
     ) !Acquired {
+        return self.acquireAvoiding(io, allocator, pool_key, capacity, &.{}, cancellation);
+    }
+
+    /// `acquire`, skipping the busy workers in `avoid` (ids of workers whose
+    /// in-flight requests this request conflicts with, see
+    /// `worker_forest.Forest.admit`). An avoided worker is still returned once
+    /// it is idle: with nothing in flight it cannot conflict.
+    pub fn acquireAvoiding(
+        self: *Pool,
+        io: std.Io,
+        allocator: std.mem.Allocator,
+        pool_key: []const u8,
+        capacity: u32,
+        avoid: []const u64,
+        cancellation: ?*const std.atomic.Value(bool),
+    ) !Acquired {
         var waited = false;
         while (true) {
             if (cancellation) |value| {
@@ -571,7 +608,7 @@ pub const Pool = struct {
             }
             const now = std.Io.Clock.awake.now(io);
             self.mutex.lockUncancelable(io);
-            const decision = try self.acquireLocked(allocator, pool_key, capacity, now);
+            const decision = try self.acquireLockedAvoiding(allocator, pool_key, capacity, avoid, now);
             if (decision) |acquired| {
                 if (waited) self.stats.waits += 1;
                 self.mutex.unlock(io);
@@ -594,14 +631,35 @@ pub const Pool = struct {
         capacity: u32,
         now: std.Io.Timestamp,
     ) !?Acquired {
+        return self.acquireLockedAvoiding(allocator, pool_key, capacity, &.{}, now);
+    }
+
+    pub fn acquireLockedAvoiding(
+        self: *Pool,
+        allocator: std.mem.Allocator,
+        pool_key: []const u8,
+        capacity: u32,
+        avoid: []const u64,
+        now: std.Io.Timestamp,
+    ) !?Acquired {
         if (!self.enabled()) return error.PersistentWorkersDisabled;
         self.reapIdleLocked(allocator, now);
 
         var same_key_starting = false;
+        var idle_avoided: ?*Worker = null;
         for (self.workers.items) |worker| {
             if (!std.mem.eql(u8, worker.pool_key, pool_key)) continue;
             if (worker.starting and !worker.retired) same_key_starting = true;
             if (!worker.acceptsRequests()) continue;
+            if (std.mem.indexOfScalar(u64, avoid, worker.id) != null) {
+                if (worker.idle() and idle_avoided == null) idle_avoided = worker;
+                continue;
+            }
+            worker.in_flight += 1;
+            worker.last_used = now;
+            return .{ .worker = worker, .fresh = false };
+        }
+        if (idle_avoided) |worker| {
             worker.in_flight += 1;
             worker.last_used = now;
             return .{ .worker = worker, .fresh = false };
@@ -664,6 +722,21 @@ pub const Pool = struct {
         self.reapIdleLocked(allocator, now);
     }
 
+    /// Returns a worker the request did not run on (its forest refused the
+    /// request): the slot is freed without counting a request, and the worker
+    /// stays healthy for the requests it is serving.
+    pub fn releaseUnused(self: *Pool, io: std.Io, allocator: std.mem.Allocator, worker: *Worker) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.releaseUnusedLocked(allocator, worker);
+    }
+
+    pub fn releaseUnusedLocked(self: *Pool, allocator: std.mem.Allocator, worker: *Worker) void {
+        if (worker.in_flight != 0) worker.in_flight -= 1;
+        self.stats.forest_conflicts += 1;
+        if (worker.retired and worker.idle()) self.removeLocked(allocator, worker);
+    }
+
     /// The fresh worker's process is up; same-key requests may now join it.
     pub fn markReady(self: *Pool, io: std.Io, worker: *Worker) void {
         self.mutex.lockUncancelable(io);
@@ -717,6 +790,7 @@ pub const Pool = struct {
             \\persistent_workers_evicted_idle {d}
             \\persistent_workers_evicted_lru {d}
             \\persistent_workers_destroyed_failed {d}
+            \\persistent_workers_forest_conflicts {d}
             \\
         , .{
             summary.max_workers,
@@ -730,6 +804,7 @@ pub const Pool = struct {
             summary.stats.evicted_idle,
             summary.stats.evicted_lru,
             summary.stats.destroyed_failed,
+            summary.stats.forest_conflicts,
         });
         defer allocator.free(text);
         try out.appendSlice(allocator, text);
@@ -829,6 +904,25 @@ test "Plan.fromCommand builds startup args and flagfiles from a keyed command" {
     try std.testing.expectEqualStrings("--persistent_worker", plan.startup_args[1]);
     try std.testing.expectEqual(@as(usize, 1), plan.flagfile_args.len);
     try std.testing.expectEqualStrings("--flagfile=bazel-out/bin/foo-kt.jar-0.params", plan.flagfile_args[0]);
+}
+
+test "Plan.fromCommand keeps requires-bash=none workers out of the bash pool" {
+    const args: []const []const u8 = &.{ "tool", "--flagfile=x.params" };
+    var keys: [3][]u8 = undefined;
+    const values = [_][]const u8{ "", "none", "bash" };
+    for (values, 0..) |value, i| {
+        const platform: reapi.Platform = .{ .properties = &.{
+            .{ .name = "requires-bash", .value = value },
+            .{ .name = key_property, .value = test_key },
+        } };
+        var plan = (try Plan.fromCommand(std.testing.allocator, testCommand(args, platform), platform)).?;
+        defer plan.deinit(std.testing.allocator);
+        keys[i] = try std.testing.allocator.dupe(u8, plan.pool_key);
+    }
+    defer for (keys) |key| std.testing.allocator.free(key);
+    try std.testing.expectEqualStrings(test_key ++ "::bash", keys[0]);
+    try std.testing.expectEqualStrings(test_key ++ "::none", keys[1]);
+    try std.testing.expectEqualStrings(test_key ++ "::bash", keys[2]);
 }
 
 test "Plan.fromCommand keeps javac-style @flagfiles and interleaved startup args" {
@@ -978,6 +1072,112 @@ test "expandRequestArguments rejects missing, oversized and self-referential fla
     @memset(big, 'x');
     var big_files = TestFiles{ .entries = &.{.{ .path = "big.params", .contents = big }} };
     try std.testing.expectError(error.FlagfileTooLarge, expandRequestArguments(std.testing.allocator, &.{"@big.params"}, big_files.reader(), true));
+}
+
+/// Test allocator that catches leaks, double and invalid frees in every
+/// build mode (`std.testing.allocator` only reports them in Debug): it tracks
+/// live allocations and poisons freed memory, so a read of freed pointers
+/// turns into a detected invalid free instead of silently working.
+const TrackingAllocator = struct {
+    backing: std.mem.Allocator = std.testing.allocator,
+    live: std.AutoHashMapUnmanaged(usize, usize) = .empty,
+    invalid_frees: usize = 0,
+
+    fn allocator(self: *TrackingAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn deinit(self: *TrackingAllocator) void {
+        var it = self.live.iterator();
+        while (it.next()) |entry| self.backing.rawFree(@as([*]u8, @ptrFromInt(entry.key_ptr.*))[0..entry.value_ptr.*], .@"1", @returnAddress());
+        self.live.deinit(self.backing);
+    }
+
+    fn expectClean(self: *TrackingAllocator) !void {
+        try std.testing.expectEqual(@as(usize, 0), self.invalid_frees);
+        try std.testing.expectEqual(@as(u32, 0), self.live.count());
+    }
+
+    fn cast(ctx: *anyopaque) *TrackingAllocator {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+        const self = cast(ctx);
+        const ptr = self.backing.rawAlloc(len, alignment, ret) orelse return null;
+        self.live.put(self.backing, @intFromPtr(ptr), len) catch {
+            self.backing.rawFree(ptr[0..len], alignment, ret);
+            return null;
+        };
+        return ptr;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) bool {
+        const self = cast(ctx);
+        const entry = self.live.getPtr(@intFromPtr(memory.ptr)) orelse {
+            self.invalid_frees += 1;
+            return false;
+        };
+        if (!self.backing.rawResize(memory, alignment, new_len, ret)) return false;
+        entry.* = new_len;
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) ?[*]u8 {
+        const self = cast(ctx);
+        if (!self.live.contains(@intFromPtr(memory.ptr))) {
+            self.invalid_frees += 1;
+            return null;
+        }
+        self.live.ensureUnusedCapacity(self.backing, 1) catch return null;
+        const moved = self.backing.rawRemap(memory, alignment, new_len, ret) orelse return null;
+        _ = self.live.remove(@intFromPtr(memory.ptr));
+        self.live.putAssumeCapacity(@intFromPtr(moved), new_len);
+        return moved;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
+        const self = cast(ctx);
+        if (!self.live.remove(@intFromPtr(memory.ptr))) {
+            self.invalid_frees += 1;
+            return;
+        }
+        @memset(memory, 0xaa);
+        self.backing.rawFree(memory, alignment, ret);
+    }
+};
+
+test "expandRequestArguments frees what it expanded when a later flagfile fails" {
+    var tracking: TrackingAllocator = .{};
+    defer tracking.deinit();
+    var files = TestFiles{ .entries = &.{
+        .{ .path = "ok.params", .contents = "--first\n--second\n--third\n" },
+        .{ .path = "nested.params", .contents = "--fourth\n@missing.params\n" },
+    } };
+    // Arguments are already expanded (and the list grown) when the failure hits.
+    try std.testing.expectError(error.FileNotFound, expandRequestArguments(tracking.allocator(), &.{ "@ok.params", "@nested.params" }, files.reader(), true));
+    try tracking.expectClean();
+    try std.testing.expectError(error.FileNotFound, expandRequestArguments(tracking.allocator(), &.{ "--literal", "@missing.params" }, files.reader(), false));
+    try tracking.expectClean();
+
+    const expanded = try expandRequestArguments(tracking.allocator(), &.{"@ok.params"}, files.reader(), true);
+    try std.testing.expectEqual(@as(usize, 3), expanded.len);
+    freeArguments(tracking.allocator(), expanded);
+    tracking.allocator().free(expanded);
+    try tracking.expectClean();
+}
+
+test "Plan.fromCommand frees its scratch lists when it falls back to the cold path" {
+    var tracking: TrackingAllocator = .{};
+    defer tracking.deinit();
+    const keyed: reapi.Platform = .{ .properties = &.{.{ .name = key_property, .value = test_key }} };
+    // Arguments were collected before the missing flagfile sends it to the cold path.
+    try std.testing.expect((try Plan.fromCommand(tracking.allocator(), testCommand(&.{ "tool", "--flag", "more" }, null), keyed)) == null);
+    try tracking.expectClean();
+
+    var plan = (try Plan.fromCommand(tracking.allocator(), testCommand(&.{ "tool", "--flagfile=x.params" }, null), keyed)).?;
+    plan.deinit(tracking.allocator());
+    try tracking.expectClean();
 }
 
 test "encodeWorkRequest frames proto requests with a varint length prefix" {
@@ -1313,6 +1513,42 @@ test "Pool multiplex workers take several requests, hold joiners while starting,
     try std.testing.expectEqual(@as(u64, 1), pool.stats.destroyed_failed);
 }
 
+test "Pool sends a request its busy worker's forest refused elsewhere, and back once that worker is idle" {
+    var log: TestDestroyLog = .{};
+    defer log.destroyed.deinit(std.testing.allocator);
+    var pool = Pool.init(.{ .max_workers = 4 }, &log, TestDestroyLog.destroy);
+    defer pool.deinit(std.testing.allocator);
+    const t0 = testTimestamp(0);
+
+    const running = (try pool.acquireLocked(std.testing.allocator, "kt", 4, t0)).?;
+    running.worker.starting = false;
+    // Another worktree's request lands on the same worker, conflicts, and gives the slot back.
+    const refused = (try pool.acquireLocked(std.testing.allocator, "kt", 4, t0)).?;
+    try std.testing.expectEqual(running.worker, refused.worker);
+    pool.releaseUnusedLocked(std.testing.allocator, refused.worker);
+    try std.testing.expectEqual(@as(u32, 1), running.worker.in_flight);
+    try std.testing.expectEqual(@as(u64, 0), running.worker.requests);
+    try std.testing.expectEqual(@as(u64, 1), pool.stats.forest_conflicts);
+
+    // Avoiding the busy worker spawns a second one for the key.
+    const avoid = [_]u64{running.worker.id};
+    const elsewhere = (try pool.acquireLockedAvoiding(std.testing.allocator, "kt", 4, &avoid, t0)).?;
+    try std.testing.expect(elsewhere.fresh);
+    try std.testing.expect(elsewhere.worker != running.worker);
+    elsewhere.worker.starting = false;
+    pool.releaseLocked(std.testing.allocator, elsewhere.worker, true, t0);
+
+    // An idle worker can't conflict, so the avoid list no longer applies to it.
+    // Its non-avoided sibling still wins while the first one is busy.
+    try std.testing.expectEqual(elsewhere.worker, (try pool.acquireLockedAvoiding(std.testing.allocator, "kt", 4, &avoid, t0)).?.worker);
+    pool.releaseLocked(std.testing.allocator, elsewhere.worker, true, t0);
+    pool.releaseLocked(std.testing.allocator, running.worker, true, t0);
+    const avoid_both = [_]u64{ running.worker.id, elsewhere.worker.id };
+    const back = (try pool.acquireLockedAvoiding(std.testing.allocator, "kt", 4, &avoid_both, t0)).?;
+    try std.testing.expect(!back.fresh);
+    try std.testing.expectEqual(@as(usize, 2), pool.workers.items.len);
+}
+
 test "Pool singleplex workers are reusable after their first release without markReady" {
     var log: TestDestroyLog = .{};
     defer log.destroyed.deinit(std.testing.allocator);
@@ -1353,7 +1589,11 @@ test "multiplexSupported follows the property, then the tool allowlist" {
     const detekt: []const []const u8 = &.{ "bazel-out/exec/bin/external/rules_detekt+/detekt/wrapper/bin", "--persistent_worker" };
     const forked_detekt: []const []const u8 = &.{ "bazel-out/exec/bin/detekt_wrapper", "--persistent_worker" };
     const unknown: []const []const u8 = &.{ "bazel-out/exec/bin/external/rules_scala/scalac", "--persistent_worker" };
+    const kotlin_cmd: []const []const u8 = &.{ "bazel-out/platform_linux_arm64-opt-exec/bin/external/rules_kotlin+/src/main/kotlin/io/bazel/kotlin/builder/cmd/build", "--persistent_worker" };
+    const kotlin_ksp: []const []const u8 = &.{ "bazel-out/platform_linux_arm64-opt-exec/bin/external/rules_kotlin+/src/main/kotlin/io/bazel/kotlin/builder/cmd/ksp2", "--persistent_worker" };
     try std.testing.expect(multiplexSupported(kotlin, null));
+    try std.testing.expect(multiplexSupported(kotlin_cmd, null));
+    try std.testing.expect(!multiplexSupported(kotlin_ksp, null));
     try std.testing.expect(multiplexSupported(javac, null));
     try std.testing.expect(multiplexSupported(detekt, null));
     try std.testing.expect(multiplexSupported(forked_detekt, null));

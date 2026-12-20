@@ -6,6 +6,7 @@ const cas = @import("cas.zig");
 const persistent_worker = @import("persistent_worker.zig");
 const protobuf = @import("protobuf_wire.zig");
 const reapi = @import("reapi.zig");
+const runtime_defaults = @import("runtime_defaults.zig");
 const staged_cas_index = @import("staged_cas_index.zig");
 const worker_forest = @import("worker_forest.zig");
 
@@ -19,7 +20,6 @@ const max_output_entries = 256 * 1024;
 const max_output_directory_depth = 128;
 const chroot_execroot_prefix = "/workspace/";
 const worker_name = "actiond";
-const supported_libc_runtimes = [_][]const u8{ "glibc2.31", "glibc2.35", "glibc2.39" };
 var next_actiondfs_workspace_id = std.atomic.Value(u64).init(0);
 
 inline fn executorTimingNow(io: std.Io) std.Io.Timestamp {
@@ -90,12 +90,17 @@ pub const ExecuteOptions = struct {
     actiondfs_stage_root_path: ?[]const u8 = null,
     staged_cas_index: ?*staged_cas_index.Index = null,
     runtime_mount_cache: ?RuntimeMountCache = null,
+    /// Runtimes mounted when the action's platform does not set `libc` or
+    /// `requires-bash`.
+    runtime_defaults: runtime_defaults.RuntimeDefaults = .{},
     cancellation: ?*const std.atomic.Value(bool) = null,
     /// Warm worker pool for actions carrying `persistentWorkerKey`; null keeps
     /// every action on the cold path.
     worker_pool: ?*persistent_worker.Pool = null,
     /// Directory that holds the long-lived worker chroots (`w<id>`).
     worker_root_path: ?[]const u8 = null,
+    /// Filled in when execution returns `error.ActionExecutableUnavailable`.
+    exec_failure: ?*action_runner.ExecFailure = null,
 };
 
 pub const PreparedExecuteOptions = struct {
@@ -413,6 +418,7 @@ pub fn executeDecodedActionWithOptions(
         .cgroup_limits = action_runner.CgroupLimits.fromPlatform(platform),
         .timeout_ns = if (action.timeout) |timeout| try timeout.toNanoseconds() else null,
         .cancellation = options.cancellation,
+        .exec_failure = options.exec_failure,
     });
     errdefer outcome.deinit(allocator);
     const execution_completed_wall = timestampNow(io);
@@ -586,8 +592,8 @@ fn appendChrootMounts(
     bind_mounts: *std.ArrayListUnmanaged(action_runner.BindMount),
     borrowed_source_count: *usize,
 ) !void {
-    const libc_runtime = try libcRuntimeFromPlatform(platform);
-    const shell_runtime = try shellRuntimeFromPlatform(platform);
+    const libc_runtime = try libcRuntimeFromPlatform(platform, options.runtime_defaults.libc);
+    const shell_runtime = try shellRuntimeFromPlatform(platform, options.runtime_defaults.shell);
     const cache = options.runtime_mount_cache orelse return error.MissingRuntimeMountCache;
     borrowed_source_count.* = std.math.maxInt(usize);
     try checkExecutionCancellation(options.cancellation);
@@ -721,7 +727,7 @@ pub fn workerTreeRssMib(io: std.Io, allocator: std.mem.Allocator, root_pid: std.
 /// `std.log` because release builds compile info logging out.
 fn logWorkerEvent(io: std.Io, comptime fmt: []const u8, args: anytype) void {
     var buffer: [1024]u8 = undefined;
-    var stderr_writer = std.Io.File.stderr().writer(io, &buffer);
+    var stderr_writer = std.Io.File.stderr().writerStreaming(io, &buffer);
     const stderr = &stderr_writer.interface;
     stderr.print(fmt ++ "\n", args) catch {};
     stderr.flush() catch {};
@@ -935,17 +941,6 @@ fn declaredOutputs(command: reapi.Command, index: usize) ?[]const u8 {
     return if (directory_index < command.output_directories.len) command.output_directories[directory_index] else null;
 }
 
-/// Removes a request's declared outputs from the shared execroot view, before
-/// the request (a stale file from an earlier action with the same path must
-/// not be collected if the tool fails to write) and after collection.
-fn deleteDeclaredOutputs(io: std.Io, view_dir: std.Io.Dir, command: reapi.Command) void {
-    var index: usize = 0;
-    while (declaredOutputs(command, index)) |path| : (index += 1) {
-        validatePath(path) catch continue;
-        view_dir.deleteTree(io, path) catch {};
-    }
-}
-
 /// Output parents created through the overlay view belong to root; hand them
 /// to the sandbox uid so the worker can create its outputs inside them.
 fn makeOutputParentsWritable(view_dir: std.Io.Dir, command: reapi.Command) void {
@@ -1019,6 +1014,7 @@ fn spawnWorkerProcess(
         .cgroup_limits = action_runner.CgroupLimits.fromPlatform(platform),
         .stderr_fd = state.stderr_fd,
         .cancellation = options.cancellation,
+        .exec_failure = options.exec_failure,
     });
     if (state.multiplex) state.multiplexer = try action_runner.WorkerMultiplexer.init(io, allocator, &state.process.?);
     pool.markReady(io, worker);
@@ -1032,8 +1028,8 @@ fn spawnWorkerProcess(
 }
 
 /// One request on a multiplex worker: the request's tree joins the worker's
-/// shared execroot view, outputs land in the shared upper and are collected
-/// from there by their declared paths.
+/// execroot forest, outputs are written in place and collected from there by
+/// their declared paths.
 fn executeSharedExecrootRequest(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -1077,8 +1073,15 @@ fn executeSharedExecrootRequest(
         state.tool_workspace = tool_workspace;
     }
     try checkExecutionCancellation(options.cancellation);
-    try forest.sync(io, allocator, store, input_root_digest, options.cancellation);
-    deleteDeclaredOutputs(io, forest.dir, command);
+    var outputs: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer outputs.deinit(allocator);
+    var output_index: usize = 0;
+    while (declaredOutputs(command, output_index)) |path| : (output_index += 1) try outputs.append(allocator, path);
+    // Syncs the inputs and clears the outputs, or refuses with
+    // error.ForestConflict when an in-flight request (another worktree's)
+    // disagrees. The claim is released once the outputs are collected; a
+    // failed request's worker is retired and keeps it.
+    const claim = try forest.admit(io, allocator, store, input_root_digest, outputs.items, options.cancellation);
     prepareOutputParentsWithCancellation(io, forest.dir, command, options.cancellation) catch |err| switch (err) {
         error.FileNotFound => return error.OutputParentCreateFailed,
         else => return err,
@@ -1140,8 +1143,8 @@ fn executeSharedExecrootRequest(
         if (outcome.stderr_digest) |digest| try index.add(io, allocator, digest);
     }
     // Outputs are regular files in the forest (on the guest's root
-    // filesystem), collected by their declared paths and removed afterwards so
-    // a later action with the same path starts clean.
+    // filesystem), collected by their declared paths and removed by `release`
+    // so a later action with the same path starts clean.
     try collectOutputFilesWithCancellation(
         io,
         allocator,
@@ -1153,7 +1156,7 @@ fn executeSharedExecrootRequest(
         options.cancellation,
         &outcome,
     );
-    deleteDeclaredOutputs(io, forest.dir, command);
+    forest.release(io, allocator, claim);
     const output_upload_completed_wall = timestampNow(io);
     outcome.execution_metadata = .{
         .worker = persistent_worker_name,
@@ -1199,6 +1202,83 @@ fn logWorkerRequestFailure(io: std.Io, key: []const u8, state: *WorkerState, act
     });
 }
 
+/// Busy workers of one key a request tries before running cold, when each
+/// one's forest refuses it (another worktree's request disagrees on a path).
+const max_forest_conflicts = 4;
+
+/// A multiplex request runs on a worker whose in-flight requests agree with
+/// it (`Forest.admit`). A refused request gives its slot back and tries the
+/// key's other workers, spawning one within the pool's budget, or waits for
+/// one to go idle; after `max_forest_conflicts` refusals it runs cold.
+fn executeWithMultiplexWorker(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    store: cas.Store,
+    pool: *persistent_worker.Pool,
+    action_digest: cas.Digest,
+    command: reapi.Command,
+    platform: ?reapi.Platform,
+    input_root_digest: cas.Digest,
+    input_output_directories: []const []const u8,
+    plan: persistent_worker.Plan,
+    options: ExecuteOptions,
+    worker_start_wall: reapi.Timestamp,
+    phase_start: std.Io.Timestamp,
+    capacity: u32,
+    timeout_ns: ?u64,
+) !action_runner.Outcome {
+    const worker_root_path = options.worker_root_path orelse return error.MissingWorkerRoot;
+    var avoid: [max_forest_conflicts]u64 = undefined;
+    var avoided: usize = 0;
+    while (true) {
+        const acquired = try pool.acquireAvoiding(io, allocator, plan.pool_key, capacity, avoid[0..avoided], options.cancellation);
+        const acquire_done = std.Io.Clock.awake.now(io);
+        const worker = acquired.worker;
+        var healthy = false;
+        var refused = false;
+        defer if (refused) pool.releaseUnused(io, allocator, worker) else pool.release(io, allocator, worker, healthy);
+
+        if (acquired.fresh) {
+            worker.process = try createWorkerState(io, allocator, worker_root_path, worker.id, plan.protocol, plan.multiplex, platform, options);
+        }
+        const state: *WorkerState = @ptrCast(@alignCast(worker.process.?));
+        if (state.protocol != plan.protocol or state.multiplex != plan.multiplex) return error.WorkerProtocolMismatch;
+
+        const outcome = executeSharedExecrootRequest(
+            io,
+            allocator,
+            store,
+            pool,
+            worker,
+            state,
+            action_digest,
+            command,
+            platform,
+            input_root_digest,
+            input_output_directories,
+            plan,
+            options,
+            worker_start_wall,
+            phase_start,
+            acquire_done,
+            timeout_ns,
+        ) catch |err| {
+            // A fresh worker has nothing in flight, so it cannot refuse; if it
+            // somehow did, retiring it keeps a never-ready record from
+            // holding up the key.
+            if (err != error.ForestConflict or acquired.fresh) return err;
+            refused = true;
+            logWorkerEvent(io, "persistent worker forest conflict key={s} worker={d} attempt={d}", .{ plan.key, state.id, avoided + 1 });
+            if (avoided == avoid.len) return err;
+            avoid[avoided] = worker.id;
+            avoided += 1;
+            continue;
+        };
+        healthy = true;
+        return outcome;
+    }
+}
+
 /// Runs the action in a warm worker. Errors other than cancellation and
 /// deadline exceeded make the caller fall back to the cold path; the worker
 /// that failed has been retired by then.
@@ -1224,6 +1304,23 @@ fn executeWithWorker(
 
     const capacity: u32 = if (plan.multiplex) (plan.multiplex_capacity orelse pool.config.multiplex_capacity) else 1;
     const phase_start = std.Io.Clock.awake.now(io);
+    if (plan.multiplex) return executeWithMultiplexWorker(
+        io,
+        allocator,
+        store,
+        pool,
+        action_digest,
+        command,
+        platform,
+        input_root_digest,
+        input_output_directories,
+        plan,
+        options,
+        worker_start_wall,
+        phase_start,
+        capacity,
+        timeout_ns,
+    );
     const acquired = try pool.acquire(io, allocator, plan.pool_key, capacity, options.cancellation);
     const acquire_done = std.Io.Clock.awake.now(io);
     const worker = acquired.worker;
@@ -1235,30 +1332,6 @@ fn executeWithWorker(
     }
     const state: *WorkerState = @ptrCast(@alignCast(worker.process.?));
     if (state.protocol != plan.protocol or state.multiplex != plan.multiplex) return error.WorkerProtocolMismatch;
-
-    if (state.multiplex) {
-        const outcome = try executeSharedExecrootRequest(
-            io,
-            allocator,
-            store,
-            pool,
-            worker,
-            state,
-            action_digest,
-            command,
-            platform,
-            input_root_digest,
-            input_output_directories,
-            plan,
-            options,
-            worker_start_wall,
-            phase_start,
-            acquire_done,
-            timeout_ns,
-        );
-        healthy = true;
-        return outcome;
-    }
 
     var workspace = try ActiondfsWorkspace.init(
         io,
@@ -1373,27 +1446,28 @@ fn executeWithWorker(
     return outcome;
 }
 
-fn libcRuntimeFromPlatform(platform: ?reapi.Platform) !?[]const u8 {
-    const value = platform orelse return null;
+/// The action's `libc` property decides when present, including `none`;
+/// otherwise the server default applies.
+fn libcRuntimeFromPlatform(platform: ?reapi.Platform, default: ?[]const u8) !?[]const u8 {
+    const value = platform orelse return default;
     for (value.properties) |property| {
         if (!std.mem.eql(u8, property.name, "libc")) continue;
-        if (property.value.len == 0 or std.mem.eql(u8, property.value, "none")) return null;
-        for (supported_libc_runtimes) |name| {
-            if (std.mem.eql(u8, property.value, name)) return name;
-        }
-        return error.UnsupportedLibcRuntime;
+        return runtime_defaults.parseLibc(property.value);
     }
-    return null;
+    return default;
 }
 
-fn shellRuntimeFromPlatform(platform: ?reapi.Platform) !?[]const u8 {
-    const value = platform orelse return null;
+/// The action's `requires-bash` property decides when present, including
+/// `none`; otherwise the server default applies. An empty value (the
+/// documented form) and `bash` select bash.
+fn shellRuntimeFromPlatform(platform: ?reapi.Platform, default: ?[]const u8) !?[]const u8 {
+    const value = platform orelse return default;
     for (value.properties) |property| {
         if (!std.mem.eql(u8, property.name, "requires-bash")) continue;
-        if (property.value.len != 0) return error.UnsupportedShellRuntime;
-        return "bash";
+        if (property.value.len == 0) return "bash";
+        return runtime_defaults.parseShell(property.value);
     }
-    return null;
+    return default;
 }
 
 fn stressCaseFromCommand(command: reapi.Command) []const u8 {
@@ -3496,13 +3570,65 @@ test "action chroot provides null and zero devices" {
 test "libc runtime platform property accepts pinned runtimes" {
     try std.testing.expectEqualStrings("glibc2.31", (try libcRuntimeFromPlatform(.{
         .properties = &.{.{ .name = "libc", .value = "glibc2.31" }},
-    })).?);
+    }, null)).?);
     try std.testing.expectEqual(@as(?[]const u8, null), try libcRuntimeFromPlatform(.{
         .properties = &.{.{ .name = "libc", .value = "none" }},
-    }));
+    }, null));
     try std.testing.expectError(error.UnsupportedLibcRuntime, libcRuntimeFromPlatform(.{
         .properties = &.{.{ .name = "libc", .value = "glibc2.17" }},
-    }));
+    }, null));
+}
+
+test "server runtime defaults apply when the platform omits the property" {
+    const buildbuddy_platform: reapi.Platform = .{ .properties = &.{
+        .{ .name = "OSFamily", .value = "Linux" },
+        .{ .name = "container-image", .value = "docker://example/image" },
+    } };
+    try std.testing.expectEqualStrings("glibc2.35", (try libcRuntimeFromPlatform(buildbuddy_platform, "glibc2.35")).?);
+    try std.testing.expectEqualStrings("bash", (try shellRuntimeFromPlatform(buildbuddy_platform, "bash")).?);
+    try std.testing.expectEqualStrings("glibc2.35", (try libcRuntimeFromPlatform(null, "glibc2.35")).?);
+    try std.testing.expectEqualStrings("bash", (try shellRuntimeFromPlatform(null, "bash")).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), try libcRuntimeFromPlatform(buildbuddy_platform, null));
+    try std.testing.expectEqual(@as(?[]const u8, null), try shellRuntimeFromPlatform(buildbuddy_platform, null));
+}
+
+test "explicit runtime properties win over server runtime defaults" {
+    try std.testing.expectEqualStrings("glibc2.39", (try libcRuntimeFromPlatform(.{
+        .properties = &.{.{ .name = "libc", .value = "glibc2.39" }},
+    }, "glibc2.35")).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), try libcRuntimeFromPlatform(.{
+        .properties = &.{.{ .name = "libc", .value = "none" }},
+    }, "glibc2.35"));
+    try std.testing.expectEqual(@as(?[]const u8, null), try libcRuntimeFromPlatform(.{
+        .properties = &.{.{ .name = "libc", .value = "" }},
+    }, "glibc2.35"));
+    try std.testing.expectError(error.UnsupportedLibcRuntime, libcRuntimeFromPlatform(.{
+        .properties = &.{.{ .name = "libc", .value = "glibc2.17" }},
+    }, "glibc2.35"));
+    try std.testing.expectEqualStrings("bash", (try shellRuntimeFromPlatform(.{
+        .properties = &.{.{ .name = "requires-bash", .value = "" }},
+    }, null)).?);
+    try std.testing.expectError(error.UnsupportedShellRuntime, shellRuntimeFromPlatform(.{
+        .properties = &.{.{ .name = "requires-bash", .value = "zsh" }},
+    }, "bash"));
+}
+
+test "requires-bash=none opts an action out of the default shell runtime" {
+    try std.testing.expectEqual(@as(?[]const u8, null), try shellRuntimeFromPlatform(.{
+        .properties = &.{.{ .name = "requires-bash", .value = "none" }},
+    }, "bash"));
+    try std.testing.expectEqual(@as(?[]const u8, null), try shellRuntimeFromPlatform(.{
+        .properties = &.{.{ .name = "requires-bash", .value = "none" }},
+    }, null));
+    try std.testing.expectEqualStrings("bash", (try shellRuntimeFromPlatform(.{
+        .properties = &.{.{ .name = "requires-bash", .value = "bash" }},
+    }, null)).?);
+    try std.testing.expectEqualStrings("bash", (try shellRuntimeFromPlatform(.{
+        .properties = &.{.{ .name = "requires-bash", .value = "" }},
+    }, "bash")).?);
+    try std.testing.expectError(error.UnsupportedShellRuntime, shellRuntimeFromPlatform(.{
+        .properties = &.{.{ .name = "requires-bash", .value = "None" }},
+    }, "bash"));
 }
 
 test "execution platform falls back to command platform" {

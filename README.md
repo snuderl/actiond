@@ -53,7 +53,8 @@ Reusing the same root keeps the local cache warm across worker restarts.
 
 ### VM Options
 
-`serve-vm` accepts these flags, as `--flag=value` or `--flag value`:
+`serve-vm` accepts these flags, as `--flag=value` or `--flag value`. Boolean
+flags accept `on`/`true`/`1` and `off`/`false`/`0`.
 
 | Flag | Default | Purpose |
 | --- | --- | --- |
@@ -69,6 +70,14 @@ Reusing the same root keeps the local cache warm across worker restarts.
 | `--start-timeout-ms` | `30000` | How long to wait for the VM to start. |
 | `--connect-timeout-ms` | `60000` | How long to wait for the guest gRPC server. |
 | `--actiondfs-stats-path` | unset | Periodically write actiondfs counters to this file (requires a build with `--config=executor_timing_logs`). |
+| `--default-libc` | `none` | libc runtime for actions whose platform has no `libc` property, for example `glibc2.35`. See [Runtime Selection](#runtime-selection). |
+| `--default-shell` | `none` | Shell runtime (`bash`) for actions whose platform has no `requires-bash` property. |
+| `--upstream` | unset | `host:port` (or `[ipv6]:port`) the guest may reach through a byte tunnel, for example `remote.buildbuddy.io:443`. The host keeps a few idle vsock connections open into the guest and dials only this address when the guest asks; DNS runs on the host and the guest does TLS itself. With it set, the guest reads the ActionCache and CAS through to this REAPI server: local hits first, upstream on a miss, inputs fetched before a local Execute. The read-through uploads nothing, and the upstream ActionCache is never written. Bazel's auth headers are forwarded per request; the daemon stores none. Until the tunnel is up, or while the upstream is unreachable, the guest serves local state only. Unset means no tunnel and no read-through. Not supported on Windows yet. |
+| `--upstream-tls` | on | TLS to `--upstream`, verified against Mozilla's root certificates embedded in the guest. `off` speaks plaintext h2c and uncompressed ByteStream: only for tests and a local stand-in upstream such as a second actiond (see `tools/e2e.sh`), never for a remote server. |
+| `--upstream-echo-check` | off | Debug: once the tunnel is up, the guest sends a payload through it and the host logs `upstream tunnel echo check ok` if it comes back unchanged. Point `--upstream` at an echo server. Requires `--upstream`. |
+| `--scheduler` | off | Run Execute calls through the guest scheduler, which merges identical in-flight actions (also across Bazel servers sharing the daemon) and serves `WaitExecution`. Off runs each Execute on its own request. With `--upstream`, the scheduler is what sends actions to the upstream's remote execution. |
+| `--execution-mode` | `remote-first` | Where the scheduler runs actions no `--routing-policy` rule places (requires `--scheduler=on`). `remote-first`: on the upstream; locally only when the upstream is offline or unreachable, rejects the action, or fails for an infrastructure reason (never when the action itself fails or exits non-zero). `local-first`: locally, spilling to the upstream when the local queue waits too long (`--local-slots`, `--spill-queue-wait-ms`, `--spill-queue-depth`). Without `--upstream` everything runs locally either way. |
+| `--routing-policy` | `TestRunner` remote-preferred | Scheduler rules as inline `key = value` entries separated by `;`. Keys: `remote-only-mnemonic`, `remote-only-argv0-prefix`, `remote-only-target-prefix` (never run locally), `local-only-mnemonic`, `local-only-target-prefix` (never sent to the upstream), `remote-preferred-mnemonic` (upstream first, local fallback, in either mode). Each entry adds a value; `key =` clears that list. Precedence: a platform the VM cannot run (`OSFamily`, `Arch`), then remote-only, then local-only, then remote-preferred, then `--execution-mode`. At most 1024 bytes once base64-encoded. |
 
 For example, on a 16-core machine with 64 GB of memory:
 
@@ -161,6 +170,19 @@ For a whole build, Bazel can inject the same property globally:
 ```bash
 --remote_default_exec_properties=requires-bash=
 ```
+
+Bazel ignores `--remote_default_exec_properties` for actions whose execution
+platform sets its own `exec_properties`. To use such a platform unchanged, set
+the runtimes on the worker instead:
+
+```bash
+darwin-actiond serve-vm --default-libc=glibc2.35 --default-shell=bash
+```
+
+The defaults apply only when the action's platform omits the property. An
+explicit `libc` on the action, including `libc=none`, still decides; likewise
+`requires-bash=none` keeps the Bash runtime out of an action when
+`--default-shell=bash` is set.
 
 ## Build From Source
 

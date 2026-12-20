@@ -4,12 +4,14 @@ const body_sink = @import("body_sink.zig");
 const bytestream = @import("bytestream.zig");
 const bytestream_service = @import("bytestream_service.zig");
 const cas = @import("cas.zig");
+const grpc_call = @import("grpc_call.zig");
 const http2_frame = @import("http2_frame.zig");
 const http2_hpack = @import("http2_hpack.zig");
 const grpc_record = @import("grpc_record.zig");
 const protobuf = @import("protobuf_wire.zig");
 const reapi = @import("reapi.zig");
 const reapi_dispatch = @import("reapi_dispatch.zig");
+const listenExclusive = @import("grpc_vsock_bridge.zig").listenExclusive;
 
 pub const ClientStream = struct {
     ctx: *anyopaque,
@@ -39,12 +41,15 @@ pub const ClientStream = struct {
     }
 };
 
+pub const Call = grpc_call.Call;
+pub const RequestContext = grpc_call.RequestContext;
+pub const ResponseStatus = grpc_call.ResponseStatus;
+
 pub const Dispatcher = struct {
     ctx: *anyopaque,
-    handle_unary: *const fn (*anyopaque, std.Io, std.mem.Allocator, []const u8, []const u8) anyerror![]u8,
-    handle_server_streaming_response: *const fn (*anyopaque, std.Io, std.mem.Allocator, []const u8, []const u8, body_sink.Writer) anyerror!void,
-    start_client_streaming: *const fn (*anyopaque, std.Io, std.mem.Allocator, []const u8) anyerror!ClientStream,
-    handle_cancellable_server_streaming_response: ?*const fn (*anyopaque, std.Io, std.mem.Allocator, []const u8, []const u8, body_sink.Writer, ?*const std.atomic.Value(bool)) anyerror!void = null,
+    handle_unary: *const fn (*anyopaque, std.Io, std.mem.Allocator, Call) anyerror![]u8,
+    handle_server_streaming_response: *const fn (*anyopaque, std.Io, std.mem.Allocator, Call) anyerror!void,
+    start_client_streaming: *const fn (*anyopaque, std.Io, std.mem.Allocator, Call) anyerror!ClientStream,
 
     pub fn fromReapiServer(server: *reapi_dispatch.Server) Dispatcher {
         return .{
@@ -52,106 +57,35 @@ pub const Dispatcher = struct {
             .handle_unary = reapiUnary,
             .handle_server_streaming_response = reapiServerStreamingResponse,
             .start_client_streaming = reapiStartClientStreaming,
-            .handle_cancellable_server_streaming_response = reapiCancellableServerStreamingResponse,
         };
     }
 
-    pub fn handleUnary(
-        self: Dispatcher,
-        io: std.Io,
-        allocator: std.mem.Allocator,
-        method: []const u8,
-        body: []const u8,
-    ) ![]u8 {
-        return self.handle_unary(self.ctx, io, allocator, method, body);
+    pub fn handleUnary(self: Dispatcher, io: std.Io, allocator: std.mem.Allocator, call: Call) ![]u8 {
+        return self.handle_unary(self.ctx, io, allocator, call);
     }
 
-    pub fn handleServerStreamingResponse(
-        self: Dispatcher,
-        io: std.Io,
-        allocator: std.mem.Allocator,
-        method: []const u8,
-        body: []const u8,
-        writer: body_sink.Writer,
-    ) !void {
-        return self.handle_server_streaming_response(self.ctx, io, allocator, method, body, writer);
+    /// `call.writer` must be set.
+    pub fn handleServerStreamingResponse(self: Dispatcher, io: std.Io, allocator: std.mem.Allocator, call: Call) !void {
+        return self.handle_server_streaming_response(self.ctx, io, allocator, call);
     }
 
-    pub fn handleCancellableServerStreamingResponse(
-        self: Dispatcher,
-        io: std.Io,
-        allocator: std.mem.Allocator,
-        method: []const u8,
-        body: []const u8,
-        writer: body_sink.Writer,
-        cancellation: ?*const std.atomic.Value(bool),
-    ) !void {
-        if (self.handle_cancellable_server_streaming_response) |handler| {
-            return handler(self.ctx, io, allocator, method, body, writer, cancellation);
-        }
-        return self.handleServerStreamingResponse(io, allocator, method, body, writer);
+    pub fn startClientStreaming(self: Dispatcher, io: std.Io, allocator: std.mem.Allocator, call: Call) !ClientStream {
+        return self.start_client_streaming(self.ctx, io, allocator, call);
     }
 
-    pub fn startClientStreaming(
-        self: Dispatcher,
-        io: std.Io,
-        allocator: std.mem.Allocator,
-        method: []const u8,
-    ) !ClientStream {
-        return self.start_client_streaming(self.ctx, io, allocator, method);
-    }
-
-    fn reapiUnary(
-        ctx: *anyopaque,
-        io: std.Io,
-        allocator: std.mem.Allocator,
-        method: []const u8,
-        body: []const u8,
-    ) ![]u8 {
+    fn reapiUnary(ctx: *anyopaque, io: std.Io, allocator: std.mem.Allocator, call: Call) ![]u8 {
         const server: *reapi_dispatch.Server = @ptrCast(@alignCast(ctx));
-        return server.*.handleUnary(io, allocator, method, body);
+        return server.*.handleUnary(io, allocator, call);
     }
 
-    fn reapiServerStreamingResponse(
-        ctx: *anyopaque,
-        io: std.Io,
-        allocator: std.mem.Allocator,
-        method: []const u8,
-        body: []const u8,
-        writer: body_sink.Writer,
-    ) !void {
+    fn reapiServerStreamingResponse(ctx: *anyopaque, io: std.Io, allocator: std.mem.Allocator, call: Call) !void {
         const server: *reapi_dispatch.Server = @ptrCast(@alignCast(ctx));
-        return server.*.handleServerStreamingResponse(io, allocator, method, body, writer);
+        return server.*.handleServerStreamingResponse(io, allocator, call);
     }
 
-    fn reapiCancellableServerStreamingResponse(
-        ctx: *anyopaque,
-        io: std.Io,
-        allocator: std.mem.Allocator,
-        method: []const u8,
-        body: []const u8,
-        writer: body_sink.Writer,
-        cancellation: ?*const std.atomic.Value(bool),
-    ) !void {
+    fn reapiStartClientStreaming(ctx: *anyopaque, io: std.Io, allocator: std.mem.Allocator, call: Call) !ClientStream {
         const server: *reapi_dispatch.Server = @ptrCast(@alignCast(ctx));
-        return server.*.handleServerStreamingResponseWithCancellation(
-            io,
-            allocator,
-            method,
-            body,
-            writer,
-            cancellation,
-        );
-    }
-
-    fn reapiStartClientStreaming(
-        ctx: *anyopaque,
-        io: std.Io,
-        allocator: std.mem.Allocator,
-        method: []const u8,
-    ) !ClientStream {
-        const server: *reapi_dispatch.Server = @ptrCast(@alignCast(ctx));
-        if (std.mem.eql(u8, method, reapi_dispatch.bytestream_write)) {
+        if (std.mem.eql(u8, call.method, reapi_dispatch.bytestream_write)) {
             const stream = try allocator.create(ByteStreamWriteClientStream);
             stream.* = .{
                 .stream = bytestream_service.WriteGrpcStream.initWithIndex(
@@ -359,6 +293,7 @@ const StreamState = struct {
     body: std.ArrayListUnmanaged(u8) = .empty,
     client_stream: ?ClientStream = null,
     inbound_window_update_pending: usize = 0,
+    ctx: RequestContext = .{},
 
     fn init(id: u31, request_budget: *RequestBudget) StreamState {
         return .{ .id = id, .request_budget = request_budget };
@@ -390,6 +325,7 @@ const StreamState = struct {
 
     fn deinit(self: *StreamState, io: std.Io, allocator: std.mem.Allocator) void {
         if (self.client_stream) |client_stream| client_stream.deinit(io, allocator);
+        self.ctx.deinit(allocator);
         if (self.method) |method| allocator.free(method);
         self.header_block.deinit(allocator);
         self.body.deinit(allocator);
@@ -596,6 +532,17 @@ const SharedHttp2Writer = struct {
         try self.mutex.lock(io);
         defer self.mutex.unlock(io);
         try writeGrpcError(self.writer, stream_id, status, message);
+    }
+
+    fn sendGrpcErrorTrailers(
+        self: *SharedHttp2Writer,
+        io: std.Io,
+        stream_id: u31,
+        trailers: []const http2_hpack.HeaderView,
+    ) !void {
+        try self.mutex.lock(io);
+        defer self.mutex.unlock(io);
+        try writeGrpcErrorTrailers(self.writer, stream_id, trailers);
     }
 
     fn sendHeaders(
@@ -1033,11 +980,11 @@ pub fn serveDispatcher(
     ignoreSigpipe();
 
     const address = try std.Io.net.IpAddress.parseLiteral(config.listen);
-    var listener = try address.listen(io, .{ .reuse_address = true });
+    var listener = try listenExclusive(io, address);
     defer listener.deinit(io);
 
     var stderr_buffer: [256]u8 = undefined;
-    var stderr_writer = std.Io.File.stderr().writer(io, &stderr_buffer);
+    var stderr_writer = std.Io.File.stderr().writerStreaming(io, &stderr_buffer);
     const stderr = &stderr_writer.interface;
     try stderr.print("actiond gRPC listening on {s}\n", .{config.listen});
     try stderr.flush();
@@ -1081,7 +1028,7 @@ fn connectionTask(
 
     handleConnection(io, allocator, dispatcher, owned_stream) catch |err| {
         var stderr_buffer: [256]u8 = undefined;
-        var stderr_writer = std.Io.File.stderr().writer(io, &stderr_buffer);
+        var stderr_writer = std.Io.File.stderr().writerStreaming(io, &stderr_buffer);
         const stderr = &stderr_writer.interface;
         stderr.print("actiond gRPC connection failed: {s}\n", .{@errorName(err)}) catch {};
         stderr.flush() catch {};
@@ -1280,6 +1227,8 @@ fn handleConnectionStreamsTracked(
             },
             .goaway => break,
             .priority, .push_promise => {},
+            // RFC 9113 section 4.1: frames of unknown type are ignored.
+            _ => {},
         }
     }
     responses.cancelAll();
@@ -1414,15 +1363,18 @@ fn finishHeaders(
     var headers = try decoder.decodeHeaderBlockAlloc(allocator, state.header_block.items);
     defer headers.deinit(allocator);
 
+    var saw_path = false;
     for (headers.items) |field| {
         if (std.mem.eql(u8, field.name, ":path")) {
             if (state.method) |old| allocator.free(old);
             state.method = try allocator.dupe(u8, field.value);
-            return;
+            saw_path = true;
+        } else {
+            try state.ctx.capture(allocator, field.name, field.value);
         }
     }
 
-    return error.MissingPathHeader;
+    if (!saw_path) return error.MissingPathHeader;
 }
 
 fn respondAndRemove(
@@ -1511,17 +1463,96 @@ fn respondStream(
 ) !void {
     const method = state.method orelse return writer.sendGrpcError(io, state.id, "13", "MissingPathHeader");
     const kind = methodKind(method) orelse return writer.sendGrpcError(io, state.id, "12", "UnsupportedMethod");
+    var response_status = ResponseStatus{};
+    defer response_status.deinit(allocator);
+    const call = Call{
+        .method = method,
+        .body = state.body.items,
+        .ctx = &state.ctx,
+        .cancellation = cancellation,
+        .status = &response_status,
+    };
     if (kind == .server_streaming) {
-        return respondServerStreaming(io, allocator, dispatcher, writer, state, method, cancellation);
+        return respondServerStreaming(io, allocator, dispatcher, writer, state, call);
     }
 
-    const response_body = dispatchGrpc(io, allocator, dispatcher, state, method) catch |err| {
-        const status = grpcStatusForError(err);
-        if (shouldLogGrpcError(err, status)) std.log.err("gRPC {s} failed: {s}", .{ method, @errorName(err) });
-        return writer.sendGrpcError(io, state.id, status, @errorName(err));
+    const response_body = dispatchGrpc(io, allocator, dispatcher, state, call) catch |err| {
+        var trailers = ErrorTrailers{};
+        defer trailers.deinit(allocator);
+        try trailers.init(allocator, method, err, &response_status);
+        return writer.sendGrpcErrorTrailers(io, state.id, trailers.headers());
     };
     defer allocator.free(response_body);
     return writer.sendGrpcSuccess(io, state.id, response_body);
+}
+
+/// The trailers of a failed call: the handler's `ResponseStatus` if it set
+/// one, otherwise the status mapped from the returned error.
+const ErrorTrailers = struct {
+    code_buffer: [11]u8 = undefined,
+    fields: [3]http2_hpack.HeaderView = undefined,
+    len: usize = 0,
+    message: []u8 = &.{},
+    details: []u8 = &.{},
+
+    fn init(
+        self: *ErrorTrailers,
+        allocator: std.mem.Allocator,
+        method: []const u8,
+        err: anyerror,
+        response_status: *const ResponseStatus,
+    ) !void {
+        const code = response_status.code orelse {
+            const status = grpcStatusForError(err);
+            if (shouldLogGrpcError(err, status)) std.log.err("gRPC {s} failed: {s}", .{ method, @errorName(err) });
+            self.fields[0] = .{ .name = "grpc-status", .value = status };
+            self.fields[1] = .{ .name = "grpc-message", .value = @errorName(err) };
+            self.len = 2;
+            return;
+        };
+        const status = try std.fmt.bufPrint(&self.code_buffer, "{d}", .{@intFromEnum(code)});
+        self.message = try percentEncodeGrpcMessage(allocator, response_status.message);
+        self.fields[0] = .{ .name = "grpc-status", .value = status };
+        self.fields[1] = .{ .name = "grpc-message", .value = self.message };
+        self.len = 2;
+        if (response_status.details_bin.len != 0) {
+            const encoder = std.base64.standard_no_pad.Encoder;
+            self.details = try allocator.alloc(u8, encoder.calcSize(response_status.details_bin.len));
+            _ = encoder.encode(self.details, response_status.details_bin);
+            self.fields[2] = .{ .name = grpc_call.grpc_status_details_header, .value = self.details };
+            self.len = 3;
+        }
+    }
+
+    fn headers(self: *const ErrorTrailers) []const http2_hpack.HeaderView {
+        return self.fields[0..self.len];
+    }
+
+    fn deinit(self: *ErrorTrailers, allocator: std.mem.Allocator) void {
+        allocator.free(self.message);
+        allocator.free(self.details);
+    }
+};
+
+/// gRPC percent-encodes `grpc-message` bytes outside printable ASCII and `%`.
+fn percentEncodeGrpcMessage(allocator: std.mem.Allocator, message: []const u8) ![]u8 {
+    const hex = "0123456789ABCDEF";
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (message) |byte| {
+        if (byte >= 0x20 and byte <= 0x7e and byte != '%') {
+            try out.append(allocator, byte);
+        } else {
+            try out.appendSlice(allocator, &.{ '%', hex[byte >> 4], hex[byte & 0xf] });
+        }
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+test "gRPC messages are percent-encoded" {
+    const encoded = try percentEncodeGrpcMessage(std.testing.allocator, "50% done\n\xff");
+    defer std.testing.allocator.free(encoded);
+    try std.testing.expectEqualStrings("50%25 done%0A%FF", encoded);
 }
 
 const Http2BodyWriter = struct {
@@ -1568,8 +1599,7 @@ fn respondServerStreaming(
     dispatcher: Dispatcher,
     writer: *SharedHttp2Writer,
     state: *StreamState,
-    method: []const u8,
-    cancellation: ?*const std.atomic.Value(bool),
+    call: Call,
 ) !void {
     try writer.sendGrpcResponseHeaders(io, state.id);
 
@@ -1577,20 +1607,13 @@ fn respondServerStreaming(
         .writer = writer,
         .stream_id = state.id,
     };
-    dispatcher.handleCancellableServerStreamingResponse(
-        io,
-        allocator,
-        method,
-        state.body.items,
-        body_writer.bodyWriter(),
-        cancellation,
-    ) catch |err| {
-        const status = grpcStatusForError(err);
-        if (shouldLogGrpcError(err, status)) std.log.err("gRPC {s} failed: {s}", .{ method, @errorName(err) });
-        try writer.sendHeaders(io, state.id, true, &.{
-            .{ .name = "grpc-status", .value = status },
-            .{ .name = "grpc-message", .value = @errorName(err) },
-        });
+    var streaming_call = call;
+    streaming_call.writer = body_writer.bodyWriter();
+    dispatcher.handleServerStreamingResponse(io, allocator, streaming_call) catch |err| {
+        var trailers = ErrorTrailers{};
+        defer trailers.deinit(allocator);
+        try trailers.init(allocator, call.method, err, call.status.?);
+        try writer.sendHeaders(io, state.id, true, trailers.headers());
         return;
     };
 
@@ -1598,7 +1621,8 @@ fn respondServerStreaming(
 }
 
 fn shouldLogGrpcError(err: anyerror, status: []const u8) bool {
-    if (std.mem.eql(u8, status, "5")) return false;
+    // NOT_FOUND and ALREADY_EXISTS are answers, not faults.
+    if (std.mem.eql(u8, status, "5") or std.mem.eql(u8, status, "6")) return false;
     return switch (err) {
         error.ExecutionCancelled, error.ExecutionDeadlineExceeded => false,
         else => true,
@@ -1630,6 +1654,7 @@ fn grpcStatusForError(err: anyerror) []const u8 {
         error.ExecutionCancelled => "1",
         error.ExecutionDeadlineExceeded => "4",
         error.FileNotFound => "5",
+        error.AlreadyExists => "6",
         error.ActionResultTooLarge,
         error.FileTooBig,
         error.OutputAggregateTooLarge,
@@ -1742,11 +1767,11 @@ fn dispatchGrpc(
     allocator: std.mem.Allocator,
     dispatcher: Dispatcher,
     state: *StreamState,
-    method: []const u8,
+    call: Call,
 ) ![]u8 {
-    const kind = methodKind(method) orelse return error.UnsupportedMethod;
+    const kind = methodKind(call.method) orelse return error.UnsupportedMethod;
     return switch (kind) {
-        .unary => try dispatcher.handleUnary(io, allocator, method, state.body.items),
+        .unary => try dispatcher.handleUnary(io, allocator, call),
         .server_streaming => unreachable,
         .client_streaming => blk: {
             try ensureClientStream(io, allocator, dispatcher, state);
@@ -1768,7 +1793,10 @@ fn ensureClientStream(
 ) !void {
     if (state.client_stream != null) return;
     const method = state.method orelse return error.MissingPathHeader;
-    state.client_stream = try dispatcher.startClientStreaming(io, allocator, method);
+    state.client_stream = try dispatcher.startClientStreaming(io, allocator, .{
+        .method = method,
+        .ctx = &state.ctx,
+    });
 }
 
 fn methodKind(method: []const u8) ?MethodKind {
@@ -1776,6 +1804,7 @@ fn methodKind(method: []const u8) ?MethodKind {
     if (std.mem.eql(u8, method, reapi_dispatch.bytestream_write)) return .client_streaming;
     if (std.mem.eql(u8, method, reapi_dispatch.cas_get_tree)) return .server_streaming;
     if (std.mem.eql(u8, method, reapi_dispatch.execution_execute)) return .server_streaming;
+    if (std.mem.eql(u8, method, reapi_dispatch.execution_wait_execution)) return .server_streaming;
 
     if (std.mem.eql(u8, method, reapi_dispatch.capabilities_get)) return .unary;
     if (std.mem.eql(u8, method, reapi_dispatch.cas_find_missing_blobs)) return .unary;
@@ -1793,14 +1822,22 @@ fn writeGrpcError(
     status: []const u8,
     message: []const u8,
 ) !void {
+    try writeGrpcErrorTrailers(writer, stream_id, &.{
+        .{ .name = "grpc-status", .value = status },
+        .{ .name = "grpc-message", .value = message },
+    });
+}
+
+fn writeGrpcErrorTrailers(
+    writer: *std.Io.Writer,
+    stream_id: u31,
+    trailers: []const http2_hpack.HeaderView,
+) !void {
     try writeHeaders(writer, stream_id, false, &.{
         .{ .name = ":status", .value = "200" },
         .{ .name = "content-type", .value = "application/grpc" },
     });
-    try writeHeaders(writer, stream_id, true, &.{
-        .{ .name = "grpc-status", .value = status },
-        .{ .name = "grpc-message", .value = message },
-    });
+    try writeHeaders(writer, stream_id, true, trailers);
     try writer.flush();
 }
 
@@ -2025,10 +2062,9 @@ test "HTTP/2 connection responds to completed streams concurrently" {
             ctx: *anyopaque,
             io: std.Io,
             allocator: std.mem.Allocator,
-            method: []const u8,
-            body: []const u8,
+            call: Call,
         ) ![]u8 {
-            _ = body;
+            const method = call.method;
             const self: *@This() = @ptrCast(@alignCast(ctx));
             if (std.mem.eql(u8, method, reapi_dispatch.capabilities_get)) {
                 self.first_started.store(1, .monotonic);
@@ -2048,49 +2084,27 @@ test "HTTP/2 connection responds to completed streams concurrently" {
             return error.UnsupportedMethod;
         }
 
-        fn serverStreaming(
-            ctx: *anyopaque,
-            io: std.Io,
-            allocator: std.mem.Allocator,
-            method: []const u8,
-            body: []const u8,
-        ) ![]u8 {
-            return unary(ctx, io, allocator, method, body);
-        }
-
         fn serverStreamingResponse(
             ctx: *anyopaque,
             io: std.Io,
             allocator: std.mem.Allocator,
-            method: []const u8,
-            body: []const u8,
-            writer: body_sink.Writer,
+            call: Call,
         ) !void {
-            const response = try serverStreaming(ctx, io, allocator, method, body);
+            const response = try unary(ctx, io, allocator, call);
             defer allocator.free(response);
-            try writer.writeAll(io, allocator, response);
-        }
-
-        fn clientStreaming(
-            ctx: *anyopaque,
-            io: std.Io,
-            allocator: std.mem.Allocator,
-            method: []const u8,
-            body: []const u8,
-        ) ![]u8 {
-            return unary(ctx, io, allocator, method, body);
+            try call.writer.?.writeAll(io, allocator, response);
         }
 
         fn startClientStreaming(
             ctx: *anyopaque,
             io: std.Io,
             allocator: std.mem.Allocator,
-            method: []const u8,
+            call: Call,
         ) !ClientStream {
             _ = ctx;
             _ = io;
             _ = allocator;
-            _ = method;
+            _ = call;
             return error.UnsupportedMethod;
         }
     };
@@ -2160,7 +2174,6 @@ test "HTTP/2 RST_STREAM cancels an active server-streaming request" {
                 .handle_unary = unary,
                 .handle_server_streaming_response = serverStreamingResponse,
                 .start_client_streaming = startClientStreaming,
-                .handle_cancellable_server_streaming_response = cancellableServerStreamingResponse,
             };
         }
 
@@ -2168,34 +2181,19 @@ test "HTTP/2 RST_STREAM cancels an active server-streaming request" {
             _: *anyopaque,
             _: std.Io,
             _: std.mem.Allocator,
-            _: []const u8,
-            _: []const u8,
+            _: Call,
         ) ![]u8 {
             return error.UnsupportedMethod;
         }
 
         fn serverStreamingResponse(
-            _: *anyopaque,
-            _: std.Io,
-            _: std.mem.Allocator,
-            _: []const u8,
-            _: []const u8,
-            _: body_sink.Writer,
-        ) !void {
-            return error.MissingCancellationToken;
-        }
-
-        fn cancellableServerStreamingResponse(
             ctx: *anyopaque,
             io: std.Io,
             _: std.mem.Allocator,
-            _: []const u8,
-            _: []const u8,
-            _: body_sink.Writer,
-            cancellation: ?*const std.atomic.Value(bool),
+            call: Call,
         ) !void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
-            const token = cancellation orelse return error.MissingCancellationToken;
+            const token = call.cancellation orelse return error.MissingCancellationToken;
             var attempts: usize = 0;
             while (!token.load(.acquire)) : (attempts += 1) {
                 if (attempts >= 1_000) return error.CancellationNotObserved;
@@ -2209,7 +2207,7 @@ test "HTTP/2 RST_STREAM cancels an active server-streaming request" {
             _: *anyopaque,
             _: std.Io,
             _: std.mem.Allocator,
-            _: []const u8,
+            _: Call,
         ) !ClientStream {
             return error.UnsupportedMethod;
         }
@@ -2269,65 +2267,36 @@ test "HTTP/2 client streaming dispatches DATA frames without buffered handler" {
             ctx: *anyopaque,
             io: std.Io,
             allocator: std.mem.Allocator,
-            method: []const u8,
-            body: []const u8,
+            call: Call,
         ) ![]u8 {
-            _ = ctx;
             _ = io;
             _ = allocator;
-            _ = method;
-            _ = body;
-            return error.UnsupportedMethod;
-        }
-
-        fn serverStreaming(
-            ctx: *anyopaque,
-            io: std.Io,
-            allocator: std.mem.Allocator,
-            method: []const u8,
-            body: []const u8,
-        ) ![]u8 {
-            return unary(ctx, io, allocator, method, body);
+            _ = call;
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.buffered_handler_called = true;
+            return error.BufferedHandlerCalled;
         }
 
         fn serverStreamingResponse(
             ctx: *anyopaque,
             io: std.Io,
             allocator: std.mem.Allocator,
-            method: []const u8,
-            body: []const u8,
-            writer: body_sink.Writer,
+            call: Call,
         ) !void {
-            const response = try serverStreaming(ctx, io, allocator, method, body);
+            const response = try unary(ctx, io, allocator, call);
             defer allocator.free(response);
-            try writer.writeAll(io, allocator, response);
-        }
-
-        fn clientStreaming(
-            ctx: *anyopaque,
-            io: std.Io,
-            allocator: std.mem.Allocator,
-            method: []const u8,
-            body: []const u8,
-        ) ![]u8 {
-            _ = io;
-            _ = allocator;
-            _ = method;
-            _ = body;
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.buffered_handler_called = true;
-            return error.BufferedHandlerCalled;
+            try call.writer.?.writeAll(io, allocator, response);
         }
 
         fn startClientStreaming(
             ctx: *anyopaque,
             io: std.Io,
             allocator: std.mem.Allocator,
-            method: []const u8,
+            call: Call,
         ) !ClientStream {
             _ = io;
             _ = allocator;
-            try std.testing.expectEqualStrings(reapi_dispatch.bytestream_write, method);
+            try std.testing.expectEqualStrings(reapi_dispatch.bytestream_write, call.method);
             return .{
                 .ctx = ctx,
                 .append_fn = append,
@@ -2468,10 +2437,11 @@ test "ReAPI dispatcher streams ByteStream writes into CAS" {
     });
     defer std.testing.allocator.free(second);
 
+    const ctx = RequestContext{};
     const stream = try dispatcher.startClientStreaming(
         std.testing.io,
         std.testing.allocator,
-        reapi_dispatch.bytestream_write,
+        .{ .method = reapi_dispatch.bytestream_write, .ctx = &ctx },
     );
     defer stream.deinit(std.testing.io, std.testing.allocator);
     try stream.append(std.testing.io, std.testing.allocator, first[0..7]);
@@ -2567,4 +2537,203 @@ test "HTTP/2 ByteStream read streams file payload after gRPC framing" {
     try std.testing.expectEqualStrings("bcde", response.data);
     try std.testing.expectEqual(@as(?grpc_record.Message, null), try it.next());
     try std.testing.expect(saw_success_trailer);
+}
+
+test "HTTP/2 passes request headers to handlers and sends handler status details" {
+    const Probe = struct {
+        const violation_subject = "blobs/abc/1";
+
+        calls: std.atomic.Value(u32) = .init(0),
+
+        fn dispatcher(self: *@This()) Dispatcher {
+            return .{
+                .ctx = self,
+                .handle_unary = unary,
+                .handle_server_streaming_response = serverStreamingResponse,
+                .start_client_streaming = startClientStreaming,
+            };
+        }
+
+        fn fail(self: *@This(), allocator: std.mem.Allocator, call: Call) !void {
+            try std.testing.expectEqualStrings("Bearer token", call.ctx.authorization.?);
+            try std.testing.expectEqualStrings("api-key", call.ctx.buildbuddy_api_key.?);
+            try std.testing.expectEqualStrings("CgQKAmJ6", call.ctx.request_metadata_bin.?);
+            try std.testing.expectEqualStrings("30S", call.ctx.grpc_timeout.?);
+            _ = self.calls.fetchAdd(1, .monotonic);
+            const status = try expectedStatus(allocator);
+            defer freeStatus(allocator, status);
+            return call.fail(allocator, status);
+        }
+
+        fn expectedStatus(allocator: std.mem.Allocator) !reapi.Status {
+            const failure = try (reapi.PreconditionFailure{
+                .violations = &.{.{ .type = reapi.PreconditionFailure.missing, .subject = violation_subject }},
+            }).toAny(allocator);
+            const details = try allocator.alloc(reapi.Any, 1);
+            details[0] = failure;
+            return .{ .code = .failed_precondition, .message = "missing 1%", .details = details };
+        }
+
+        fn freeStatus(allocator: std.mem.Allocator, status: reapi.Status) void {
+            allocator.free(status.details[0].value);
+            allocator.free(status.details);
+        }
+
+        fn unary(ctx: *anyopaque, _: std.Io, allocator: std.mem.Allocator, call: Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try self.fail(allocator, call);
+            return error.ExpectedFailure;
+        }
+
+        fn serverStreamingResponse(ctx: *anyopaque, _: std.Io, allocator: std.mem.Allocator, call: Call) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (call.writer == null) return error.MissingWriter;
+            return self.fail(allocator, call);
+        }
+
+        fn startClientStreaming(_: *anyopaque, _: std.Io, _: std.mem.Allocator, _: Call) !ClientStream {
+            return error.UnsupportedMethod;
+        }
+    };
+
+    var input: std.ArrayListUnmanaged(u8) = .empty;
+    defer input.deinit(std.testing.allocator);
+    try input.appendSlice(std.testing.allocator, http2_frame.client_connection_preface);
+    try appendFrame(std.testing.allocator, &input, .{
+        .length = 0,
+        .type = .settings,
+        .flags = 0,
+        .stream_id = 0,
+    }, "");
+    const request = try encodeGrpcRequest(std.testing.allocator, reapi.GetCapabilitiesRequest{});
+    defer std.testing.allocator.free(request);
+    for ([_]struct { id: u31, method: []const u8 }{
+        .{ .id = 1, .method = reapi_dispatch.capabilities_get },
+        .{ .id = 3, .method = reapi_dispatch.execution_execute },
+    }) |stream| {
+        const header_block = try http2_hpack.encodeHeaderBlockAlloc(std.testing.allocator, &.{
+            .{ .name = ":method", .value = "POST" },
+            .{ .name = ":scheme", .value = "http" },
+            .{ .name = ":path", .value = stream.method },
+            .{ .name = "content-type", .value = "application/grpc" },
+            .{ .name = grpc_call.authorization_header, .value = "Bearer token" },
+            .{ .name = grpc_call.buildbuddy_api_key_header, .value = "api-key" },
+            .{ .name = grpc_call.request_metadata_header, .value = "CgQKAmJ6" },
+            .{ .name = grpc_call.grpc_timeout_header, .value = "30S" },
+        });
+        defer std.testing.allocator.free(header_block);
+        try appendFrame(std.testing.allocator, &input, .{
+            .length = header_block.len,
+            .type = .headers,
+            .flags = http2_frame.flag_end_headers,
+            .stream_id = stream.id,
+        }, header_block);
+        try appendFrame(std.testing.allocator, &input, .{
+            .length = request.len,
+            .type = .data,
+            .flags = http2_frame.flag_end_stream,
+            .stream_id = stream.id,
+        }, request);
+    }
+
+    var probe = Probe{};
+    var reader = std.Io.Reader.fixed(input.items);
+    var output: std.Io.Writer.Allocating = .init(std.heap.smp_allocator);
+    defer output.deinit();
+    try handleConnectionStreams(
+        std.testing.io,
+        std.heap.smp_allocator,
+        probe.dispatcher(),
+        &reader,
+        &output.writer,
+    );
+    try std.testing.expectEqual(@as(u32, 2), probe.calls.load(.monotonic));
+
+    const expected_status = try Probe.expectedStatus(std.testing.allocator);
+    defer Probe.freeStatus(std.testing.allocator, expected_status);
+    const expected_details = try reapi.encodeAlloc(std.testing.allocator, expected_status);
+    defer std.testing.allocator.free(expected_details);
+
+    var response_reader = std.Io.Reader.fixed(output.writer.buffered());
+    var frame_payload: std.ArrayListUnmanaged(u8) = .empty;
+    defer frame_payload.deinit(std.testing.allocator);
+    var decoder = http2_hpack.Decoder.init(std.testing.allocator);
+    defer decoder.deinit();
+    var trailer_count: usize = 0;
+    while (true) {
+        const frame = readFrame(std.testing.allocator, &response_reader, &frame_payload) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => |e| return e,
+        };
+        if (frame.header.type != .headers) continue;
+        var fields = try decoder.decodeHeaderBlockAlloc(std.testing.allocator, frame.payload);
+        defer fields.deinit(std.testing.allocator);
+        if (!http2_frame.hasFlag(frame.header.flags, http2_frame.flag_end_stream)) continue;
+
+        var saw_status = false;
+        var saw_message = false;
+        var saw_details = false;
+        for (fields.items) |field| {
+            if (std.mem.eql(u8, field.name, "grpc-status")) {
+                try std.testing.expectEqualStrings("9", field.value);
+                saw_status = true;
+            } else if (std.mem.eql(u8, field.name, "grpc-message")) {
+                try std.testing.expectEqualStrings("missing 1%25", field.value);
+                saw_message = true;
+            } else if (std.mem.eql(u8, field.name, grpc_call.grpc_status_details_header)) {
+                const decoder64 = std.base64.standard_no_pad.Decoder;
+                const decoded = try std.testing.allocator.alloc(u8, try decoder64.calcSizeForSlice(field.value));
+                defer std.testing.allocator.free(decoded);
+                try decoder64.decode(decoded, field.value);
+                try std.testing.expectEqualSlices(u8, expected_details, decoded);
+                saw_details = true;
+            }
+        }
+        try std.testing.expect(saw_status and saw_message and saw_details);
+        trailer_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), trailer_count);
+}
+
+test "HTTP/2 connection ignores frames of unknown type" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var input: std.ArrayListUnmanaged(u8) = .empty;
+    defer input.deinit(std.testing.allocator);
+    try input.appendSlice(std.testing.allocator, http2_frame.client_connection_preface);
+    try appendFrame(std.testing.allocator, &input, .{ .length = 0, .type = .settings, .flags = 0, .stream_id = 0 }, "");
+    // Unknown types 0xfa and 0x0b (unassigned), on the connection and on a stream.
+    try appendFrame(std.testing.allocator, &input, .{ .length = 0, .type = @enumFromInt(0xfa), .flags = 0xff, .stream_id = 0 }, "junk");
+    try appendFrame(std.testing.allocator, &input, .{ .length = 0, .type = @enumFromInt(0x0b), .flags = 0, .stream_id = 1 }, "x");
+    const request = try encodeGrpcRequest(std.testing.allocator, reapi.GetCapabilitiesRequest{});
+    defer std.testing.allocator.free(request);
+    try appendGrpcRequestFrames(std.testing.allocator, &input, 1, reapi_dispatch.capabilities_get, request);
+
+    var reader = std.Io.Reader.fixed(input.items);
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    var server = reapi_dispatch.Server.init(cas.Store.init(tmp.dir));
+    try handleConnectionStreams(std.testing.io, std.testing.allocator, Dispatcher.fromReapiServer(&server), &reader, &output.writer);
+
+    var response_reader = std.Io.Reader.fixed(output.writer.buffered());
+    var frame_payload: std.ArrayListUnmanaged(u8) = .empty;
+    defer frame_payload.deinit(std.testing.allocator);
+    var decoder = http2_hpack.Decoder.init(std.testing.allocator);
+    defer decoder.deinit();
+    var saw_success = false;
+    while (true) {
+        const frame = readFrame(std.testing.allocator, &response_reader, &frame_payload) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => |e| return e,
+        };
+        if (frame.header.type != .headers or frame.header.stream_id != 1) continue;
+        if (!http2_frame.hasFlag(frame.header.flags, http2_frame.flag_end_stream)) continue;
+        var trailers = try decoder.decodeHeaderBlockAlloc(std.testing.allocator, frame.payload);
+        defer trailers.deinit(std.testing.allocator);
+        for (trailers.items) |field| {
+            if (std.mem.eql(u8, field.name, "grpc-status")) saw_success = std.mem.eql(u8, field.value, "0");
+        }
+    }
+    try std.testing.expect(saw_success);
 }

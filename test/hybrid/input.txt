@@ -1,0 +1,1 @@
+hybrid input consumed across the local/upstream boundary

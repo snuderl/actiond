@@ -103,7 +103,281 @@ pub const RunOptions = struct {
     cancellation: ?*const std.atomic.Value(bool) = null,
     sandbox_uid: u32 = 65534,
     sandbox_gid: u32 = 65534,
+    /// Filled in when the run returns `error.ActionExecutableUnavailable`.
+    exec_failure: ?*ExecFailure = null,
 };
+
+/// Why the action's program could not be started: the sandbox was set up but
+/// execve failed, so nothing ran. The runner returns
+/// `error.ActionExecutableUnavailable` and fills this in. Retrying on another
+/// executor is always safe.
+///
+/// Clients see it as an ExecuteResponse status (see `OwnedStatus`):
+/// FAILED_PRECONDITION, message `cannot execute <path>: <ERRNO>[ (<detail>)]`,
+/// and a `google.rpc.ErrorInfo` detail with reason `reason` and domain
+/// `domain`, whose metadata carries `path`, `errno`, `cause` and, when known,
+/// `interpreter`.
+pub const ExecFailure = struct {
+    pub const reason = "ACTION_EXECUTABLE_UNAVAILABLE";
+    pub const domain = "actiond";
+    pub const max_path_bytes = 1024;
+    pub const max_interpreter_bytes = 256;
+
+    pub const Cause = enum(u8) {
+        /// The program itself: missing, not executable, or not a format the
+        /// kernel runs (ENOEXEC).
+        executable = 0,
+        /// The program exists but its ELF interpreter (PT_INTERP, the dynamic
+        /// loader) does not.
+        elf_interpreter = 1,
+        /// The program exists but its `#!` interpreter does not.
+        script_interpreter = 2,
+        /// The program exists and execve reported ENOENT, but its header could
+        /// not be read to name the missing interpreter.
+        interpreter = 3,
+    };
+
+    errno: std.posix.E = .SUCCESS,
+    cause: Cause = .executable,
+    path_buffer: [max_path_bytes]u8 = undefined,
+    path_len: usize = 0,
+    interpreter_buffer: [max_interpreter_bytes]u8 = undefined,
+    interpreter_len: usize = 0,
+
+    /// The program path that failed: the PATH candidate that exists when one
+    /// does, otherwise argv[0]. Truncated to `max_path_bytes`.
+    pub fn path(self: *const ExecFailure) []const u8 {
+        return self.path_buffer[0..self.path_len];
+    }
+
+    pub fn interpreter(self: *const ExecFailure) ?[]const u8 {
+        if (self.interpreter_len == 0) return null;
+        return self.interpreter_buffer[0..self.interpreter_len];
+    }
+
+    fn setPath(self: *ExecFailure, value: []const u8) void {
+        self.path_len = @min(value.len, self.path_buffer.len);
+        @memcpy(self.path_buffer[0..self.path_len], value[0..self.path_len]);
+    }
+
+    fn setInterpreter(self: *ExecFailure, value: []const u8) void {
+        self.interpreter_len = @min(value.len, self.interpreter_buffer.len);
+        @memcpy(self.interpreter_buffer[0..self.interpreter_len], value[0..self.interpreter_len]);
+    }
+
+    /// `ENOENT`, `EACCES`, ...; `E<number>` for an errno without a name.
+    pub fn errnoName(self: *const ExecFailure, buffer: *[16]u8) []const u8 {
+        if (std.enums.tagName(std.posix.E, self.errno)) |name| {
+            return std.fmt.bufPrint(buffer, "E{s}", .{name}) catch unreachable;
+        }
+        return std.fmt.bufPrint(buffer, "E{d}", .{@intFromEnum(self.errno)}) catch unreachable;
+    }
+
+    /// `cannot execute <path>: <ERRNO>`, with the missing interpreter when
+    /// that is the cause. The caller frees it.
+    pub fn message(self: *const ExecFailure, allocator: std.mem.Allocator) ![]u8 {
+        var errno_buffer: [16]u8 = undefined;
+        const errno_name = self.errnoName(&errno_buffer);
+        return switch (self.cause) {
+            .executable => std.fmt.allocPrint(allocator, "cannot execute {s}: {s}", .{ self.path(), errno_name }),
+            .elf_interpreter => std.fmt.allocPrint(allocator, "cannot execute {s}: {s} (ELF interpreter {s} not found)", .{
+                self.path(), errno_name, self.interpreter() orelse "",
+            }),
+            .script_interpreter => std.fmt.allocPrint(allocator, "cannot execute {s}: {s} (script interpreter {s} not found)", .{
+                self.path(), errno_name, self.interpreter() orelse "",
+            }),
+            .interpreter => std.fmt.allocPrint(allocator, "cannot execute {s}: {s} (the file exists; its interpreter was not found)", .{
+                self.path(), errno_name,
+            }),
+        };
+    }
+
+    /// The ExecuteResponse status for this failure. Its message and detail are
+    /// owned by the returned value.
+    pub fn toStatus(self: *const ExecFailure, allocator: std.mem.Allocator) !OwnedStatus {
+        const status_message = try self.message(allocator);
+        errdefer allocator.free(status_message);
+        var errno_buffer: [16]u8 = undefined;
+        var metadata_buffer: [4]reapi.ErrorInfo.Entry = undefined;
+        var metadata_len: usize = 3;
+        metadata_buffer[0] = .{ .key = "path", .value = self.path() };
+        metadata_buffer[1] = .{ .key = "errno", .value = self.errnoName(&errno_buffer) };
+        metadata_buffer[2] = .{ .key = "cause", .value = @tagName(self.cause) };
+        if (self.interpreter()) |value| {
+            metadata_buffer[3] = .{ .key = "interpreter", .value = value };
+            metadata_len = 4;
+        }
+        const detail = try (reapi.ErrorInfo{
+            .reason = reason,
+            .domain = domain,
+            .metadata = metadata_buffer[0..metadata_len],
+        }).toAny(allocator);
+        return .{ .message = status_message, .detail = detail };
+    }
+
+    /// True for an ExecuteResponse status produced by `toStatus`: what a
+    /// scheduler matches to retry the action on another executor.
+    pub fn matches(status: reapi.Status) bool {
+        if (status.code != .failed_precondition) return false;
+        const info = status.error_info orelse return false;
+        return std.mem.eql(u8, info.reason, reason) and std.mem.eql(u8, info.domain, domain);
+    }
+
+    pub const OwnedStatus = struct {
+        message: []u8,
+        detail: reapi.Any,
+
+        pub fn status(self: *const OwnedStatus) reapi.Status {
+            return .{
+                .code = .failed_precondition,
+                .message = self.message,
+                .details = (&self.detail)[0..1],
+            };
+        }
+
+        pub fn deinit(self: *OwnedStatus, allocator: std.mem.Allocator) void {
+            allocator.free(self.message);
+            allocator.free(self.detail.value);
+            self.* = undefined;
+        }
+    };
+};
+
+/// What the sandboxed child reported on the setup pipe before exec (or exit).
+const SetupSignal = union(enum) {
+    /// Setup completed and execve succeeded (the pipe closed on exec).
+    ready,
+    /// Setup failed before the program was exec'd, or the pipe carried
+    /// something unexpected.
+    setup_failed,
+    /// Setup completed but execve failed.
+    exec_failed: ExecFailedFrame,
+};
+
+/// The exec-failure frame: tag, u32 errno, u8 cause, u16 candidate index
+/// (`no_exec_candidate` when no candidate exists), u16 interpreter length,
+/// then the interpreter path.
+const ExecFailedFrame = struct {
+    errno: u32,
+    cause: ExecFailure.Cause,
+    candidate: ?u16,
+    interpreter: []const u8,
+};
+
+const no_exec_candidate: u16 = std.math.maxInt(u16);
+const exec_failure_header_length = child_setup_frame_length + 1 + 2 + 2;
+const exec_failure_frame_max = exec_failure_header_length + ExecFailure.max_interpreter_bytes;
+/// Everything the child may write on the setup pipe: a ready frame, then at
+/// most one exec-failure frame. Well under PIPE_BUF, so each write is atomic.
+const setup_signal_max = child_setup_frame_length + exec_failure_frame_max;
+
+fn encodeExecFailedFrame(buffer: *[exec_failure_frame_max]u8, frame: ExecFailedFrame) []const u8 {
+    const interpreter_len: u16 = @intCast(@min(frame.interpreter.len, ExecFailure.max_interpreter_bytes));
+    buffer[0] = child_setup_exec_failure_tag;
+    std.mem.writeInt(u32, buffer[1..5], frame.errno, .little);
+    buffer[5] = @intFromEnum(frame.cause);
+    std.mem.writeInt(u16, buffer[6..8], frame.candidate orelse no_exec_candidate, .little);
+    std.mem.writeInt(u16, buffer[8..10], interpreter_len, .little);
+    @memcpy(buffer[exec_failure_header_length..][0..interpreter_len], frame.interpreter[0..interpreter_len]);
+    return buffer[0 .. exec_failure_header_length + interpreter_len];
+}
+
+/// Parses everything the child wrote on the setup pipe up to EOF.
+fn parseSetupSignal(bytes: []const u8) SetupSignal {
+    if (bytes.len < child_setup_frame_length) return .setup_failed;
+    if (bytes[0] != child_setup_ready_tag) return .setup_failed;
+    if (std.mem.readInt(u32, bytes[1..child_setup_frame_length], .little) != 0) return .setup_failed;
+    const rest = bytes[child_setup_frame_length..];
+    if (rest.len == 0) return .ready;
+    if (rest.len < exec_failure_header_length or rest[0] != child_setup_exec_failure_tag) return .setup_failed;
+    const cause = std.enums.fromInt(ExecFailure.Cause, rest[5]) orelse return .setup_failed;
+    const candidate = std.mem.readInt(u16, rest[6..8], .little);
+    const interpreter_len = std.mem.readInt(u16, rest[8..10], .little);
+    if (rest.len != exec_failure_header_length + interpreter_len) return .setup_failed;
+    return .{ .exec_failed = .{
+        .errno = std.mem.readInt(u32, rest[1..5], .little),
+        .cause = cause,
+        .candidate = if (candidate == no_exec_candidate) null else candidate,
+        .interpreter = rest[exec_failure_header_length..],
+    } };
+}
+
+/// Fills `out` from the child's exec-failure frame. The path is the candidate
+/// the child named, or argv[0] when none of the candidates exists.
+fn recordExecFailure(
+    out: ?*ExecFailure,
+    frame: ExecFailedFrame,
+    argv0: []const u8,
+    exec_candidates: []const [:0]u8,
+) void {
+    const failure = out orelse return;
+    failure.* = .{};
+    failure.errno = @enumFromInt(@as(u16, @truncate(frame.errno)));
+    failure.cause = frame.cause;
+    const candidate_path: []const u8 = if (frame.candidate) |index|
+        (if (index < exec_candidates.len) exec_candidates[index] else argv0)
+    else
+        argv0;
+    failure.setPath(candidate_path);
+    failure.setInterpreter(frame.interpreter);
+}
+
+/// When execve reports ENOENT for a file that exists, the missing file is its
+/// interpreter. Names it from the file's first bytes: the `#!` line of a
+/// script, or the PT_INTERP segment of an ELF binary (found when the program
+/// headers and the interpreter path lie within `header`, as they do for
+/// linker-produced binaries).
+const MissingInterpreter = struct {
+    cause: ExecFailure.Cause,
+    path: []const u8 = "",
+};
+
+fn classifyMissingInterpreter(header: []const u8) MissingInterpreter {
+    if (std.mem.startsWith(u8, header, "#!")) {
+        var rest = header[2..];
+        while (rest.len != 0 and (rest[0] == ' ' or rest[0] == '\t')) rest = rest[1..];
+        const end = std.mem.indexOfAny(u8, rest, " \t\r\n\x00") orelse rest.len;
+        if (end == 0) return .{ .cause = .interpreter };
+        return .{ .cause = .script_interpreter, .path = rest[0..end] };
+    }
+    if (elfInterpreter(header)) |interp| return .{ .cause = .elf_interpreter, .path = interp };
+    return .{ .cause = .interpreter };
+}
+
+fn elfInterpreter(header: []const u8) ?[]const u8 {
+    if (header.len < 52 or !std.mem.eql(u8, header[0..4], "\x7fELF")) return null;
+    const is_64 = switch (header[4]) {
+        1 => false,
+        2 => true,
+        else => return null,
+    };
+    const endian: std.builtin.Endian = switch (header[5]) {
+        1 => .little,
+        2 => .big,
+        else => return null,
+    };
+    if (is_64 and header.len < 64) return null;
+    const phoff: u64 = if (is_64) std.mem.readInt(u64, header[32..40], endian) else std.mem.readInt(u32, header[28..32], endian);
+    const phentsize: u16 = std.mem.readInt(u16, if (is_64) header[54..56] else header[42..44], endian);
+    const phnum: u16 = std.mem.readInt(u16, if (is_64) header[56..58] else header[44..46], endian);
+    const min_entry: u16 = if (is_64) 56 else 32;
+    if (phentsize < min_entry) return null;
+    var index: u16 = 0;
+    while (index < phnum) : (index += 1) {
+        const start = std.math.add(u64, phoff, @as(u64, index) * phentsize) catch return null;
+        if (start > header.len or header.len - start < min_entry) return null;
+        const entry = header[@intCast(start)..][0..min_entry];
+        if (std.mem.readInt(u32, entry[0..4], endian) != 3) continue; // PT_INTERP
+        const offset: u64 = if (is_64) std.mem.readInt(u64, entry[8..16], endian) else std.mem.readInt(u32, entry[4..8], endian);
+        const size: u64 = if (is_64) std.mem.readInt(u64, entry[32..40], endian) else std.mem.readInt(u32, entry[16..20], endian);
+        if (offset > header.len or size > header.len - offset) return null;
+        const bytes = header[@intCast(offset)..][0..@intCast(size)];
+        const len = std.mem.indexOfScalar(u8, bytes, 0) orelse bytes.len;
+        if (len == 0) return null;
+        return bytes[0..len];
+    }
+    return null;
+}
 
 const ExecutionControl = struct {
     started: ?std.Io.Timestamp,
@@ -538,13 +812,16 @@ fn runCommandChroot(
     stderr_pipe.close(1);
     setup_pipe.close(1);
 
-    const setup_signaled = try readSetupSignal(
+    var setup_buffer: [setup_signal_max]u8 = undefined;
+    const setup_signal = try readSetupSignal(
         io,
         setup_pipe.endpoint(0),
         execution_control,
+        &setup_buffer,
     );
     setup_pipe.close(0);
-    if (!setup_signaled) return error.SandboxSetupFailed;
+    try checkSetupSignal(setup_signal, options.exec_failure, command.arguments[0], exec_candidates.items);
+    const setup_signaled = true;
     const setup_completed = runnerTimingNow(io);
 
     const child_result = try collectChildResult(
@@ -602,6 +879,8 @@ pub const WorkerSpawnOptions = struct {
     cancellation: ?*const std.atomic.Value(bool) = null,
     sandbox_uid: u32 = 65534,
     sandbox_gid: u32 = 65534,
+    /// Filled in when the spawn returns `error.ActionExecutableUnavailable`.
+    exec_failure: ?*ExecFailure = null,
 };
 
 /// A long-lived worker process started by `spawnPersistentWorker`. The caller
@@ -997,9 +1276,10 @@ pub fn spawnPersistentWorker(
     stdin_pipe.close(0);
     stdout_pipe.close(1);
     setup_pipe.close(1);
-    const setup_signaled = try readSetupSignal(io, setup_pipe.endpoint(0), control);
+    var setup_buffer: [setup_signal_max]u8 = undefined;
+    const setup_signal = try readSetupSignal(io, setup_pipe.endpoint(0), control, &setup_buffer);
     setup_pipe.close(0);
-    if (!setup_signaled) return error.SandboxSetupFailed;
+    try checkSetupSignal(setup_signal, options.exec_failure, argv_strings[0], exec_candidates.items);
 
     // Our pipe ends are non-blocking so request writes and response reads can
     // honor deadlines and cancellation; the worker's ends stay blocking.
@@ -1116,27 +1396,79 @@ fn forkAction(action: ForkAction) !std.os.linux.pid_t {
     childInstallSocketFilter();
     childRestoreSigpipeDefault();
     childWriteSetupComplete();
+    // Like execvp: ENOENT/ENOTDIR move on to the next PATH entry, EACCES is
+    // remembered, anything else (ENOEXEC, ...) stops and is reported. When
+    // the search runs out, the first candidate that exists is reported: with
+    // EACCES, or with ENOENT, which for an existing file means its
+    // interpreter is missing.
     var exec_errno: std.posix.E = .NOENT;
-    var saw_access_denied = false;
-    for (action.exec_candidates) |candidate| {
+    var found: ?u16 = null;
+    var found_errno: std.posix.E = .NOENT;
+    var cause: ExecFailure.Cause = .executable;
+    var header: [4096]u8 = undefined;
+    var interpreter: []const u8 = "";
+    for (action.exec_candidates, 0..) |candidate, index| {
         const execve_rc = linux.execve(candidate.ptr, action.argv, action.envp);
         exec_errno = std.os.linux.errno(execve_rc);
         switch (exec_errno) {
-            .NOENT, .NOTDIR => continue,
-            .ACCES => {
-                saw_access_denied = true;
-                continue;
+            .NOENT => {
+                if (found == null and linux.errno(linux.access(candidate.ptr, linux.F_OK)) == .SUCCESS) {
+                    found = @intCast(@min(index, no_exec_candidate - 1));
+                    found_errno = .NOENT;
+                    const missing = classifyMissingInterpreter(childReadHeader(candidate.ptr, &header));
+                    cause = missing.cause;
+                    interpreter = missing.path;
+                }
             },
-            else => break,
+            .NOTDIR => {},
+            .ACCES => if (found == null) {
+                found = @intCast(@min(index, no_exec_candidate - 1));
+                found_errno = .ACCES;
+            },
+            else => {
+                found = @intCast(@min(index, no_exec_candidate - 1));
+                cause = .executable;
+                interpreter = "";
+                break;
+            },
         }
+    } else {
+        if (found != null) exec_errno = found_errno;
     }
-    if (saw_access_denied and (exec_errno == .NOENT or exec_errno == .NOTDIR))
-        exec_errno = .ACCES;
     childWriteLiteral("actiond child setup failed: execve ");
     childWriteBytes(@tagName(exec_errno));
     childWriteLiteral("\n");
-    childWriteSetupFrame(child_setup_exec_failure_tag, @intFromEnum(exec_errno));
+    var frame_buffer: [exec_failure_frame_max]u8 = undefined;
+    childWriteSetupBytes(encodeExecFailedFrame(&frame_buffer, .{
+        .errno = @intFromEnum(exec_errno),
+        .cause = cause,
+        .candidate = found,
+        .interpreter = interpreter,
+    }));
     linux.exit(127);
+}
+
+/// Reads up to `buffer.len` bytes from the start of `path`; empty when the
+/// file cannot be opened or read (for example execute-only permissions).
+fn childReadHeader(path: [*:0]const u8, buffer: []u8) []const u8 {
+    const linux = std.os.linux;
+    const fd_rc = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NONBLOCK = true }, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return buffer[0..0];
+    const fd: std.posix.fd_t = @intCast(fd_rc);
+    defer childClose(fd);
+    var len: usize = 0;
+    while (len < buffer.len) {
+        const rc = linux.read(fd, buffer[len..].ptr, buffer.len - len);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {
+                if (rc == 0) break;
+                len += rc;
+            },
+            .INTR => continue,
+            else => break,
+        }
+    }
+    return buffer[0..len];
 }
 
 fn childEnterSandboxProcess() void {
@@ -1410,11 +1742,14 @@ fn childWriteSetupComplete() void {
 }
 
 fn childWriteSetupFrame(tag: u8, value: u32) void {
-    const linux = std.os.linux;
     var frame: [child_setup_frame_length]u8 = undefined;
     frame[0] = tag;
     std.mem.writeInt(u32, frame[1..child_setup_frame_length], value, .little);
+    childWriteSetupBytes(&frame);
+}
 
+fn childWriteSetupBytes(frame: []const u8) void {
+    const linux = std.os.linux;
     var offset: usize = 0;
     while (offset < frame.len) {
         const rc = linux.write(child_setup_fd, frame[offset..].ptr, frame.len - offset);
@@ -1654,14 +1989,34 @@ fn collectChildResult(
     };
 }
 
+/// `error.SandboxSetupFailed` when setup failed before exec;
+/// `error.ActionExecutableUnavailable`, with `exec_failure` filled in, when
+/// setup completed but the program could not be exec'd.
+fn checkSetupSignal(
+    signal: SetupSignal,
+    exec_failure: ?*ExecFailure,
+    argv0: []const u8,
+    exec_candidates: []const [:0]u8,
+) error{ SandboxSetupFailed, ActionExecutableUnavailable }!void {
+    switch (signal) {
+        .ready => {},
+        .setup_failed => return error.SandboxSetupFailed,
+        .exec_failed => |frame| {
+            recordExecFailure(exec_failure, frame, argv0, exec_candidates);
+            return error.ActionExecutableUnavailable;
+        },
+    }
+}
+
+/// Reads the setup pipe until EOF: the child closes it by exec'ing (CLOEXEC)
+/// or by exiting. `buffer` backs the returned exec-failure interpreter path.
 fn readSetupSignal(
     io: std.Io,
     fd: std.posix.fd_t,
     execution_control: ExecutionControl,
-) !bool {
-    var frame: [child_setup_frame_length]u8 = undefined;
-    var frame_length: usize = 0;
-    var ready_signaled = false;
+    buffer: *[setup_signal_max]u8,
+) !SetupSignal {
+    var length: usize = 0;
     var poll_fds = [_]std.os.linux.pollfd{
         .{ .fd = fd, .events = std.os.linux.POLL.IN | std.os.linux.POLL.HUP | std.os.linux.POLL.ERR, .revents = 0 },
     };
@@ -1675,23 +2030,13 @@ fn readSetupSignal(
             .INTR => continue,
             else => return error.Unexpected,
         }
-        const rc = std.os.linux.read(fd, frame[frame_length..].ptr, frame.len - frame_length);
+        // A full buffer means the child wrote more than it ever should.
+        if (length == buffer.len) return .setup_failed;
+        const rc = std.os.linux.read(fd, buffer[length..].ptr, buffer.len - length);
         switch (std.os.linux.errno(rc)) {
             .SUCCESS => {
-                if (rc == 0) return frame_length == 0 and ready_signaled;
-                frame_length += rc;
-                if (frame_length != frame.len) continue;
-                frame_length = 0;
-
-                const value = std.mem.readInt(u32, frame[1..child_setup_frame_length], .little);
-                switch (frame[0]) {
-                    child_setup_ready_tag => {
-                        if (ready_signaled or value != 0) return false;
-                        ready_signaled = true;
-                    },
-                    child_setup_exec_failure_tag => return false,
-                    else => return false,
-                }
+                if (rc == 0) return parseSetupSignal(buffer[0..length]);
+                length += rc;
             },
             .INTR => continue,
             else => return error.Unexpected,
@@ -1978,6 +2323,277 @@ test "setup frame distinguishes execve failure from a program exit status" {
         std.mem.readInt(u32, frame[1..child_setup_frame_length], .little),
     );
     try std.testing.expect(child_setup_exec_failure_tag != child_setup_ready_tag);
+}
+
+fn testSetupBytes(buffer: *[setup_signal_max]u8, frame: ?ExecFailedFrame) []const u8 {
+    buffer[0] = child_setup_ready_tag;
+    std.mem.writeInt(u32, buffer[1..child_setup_frame_length], 0, .little);
+    const exec_frame = frame orelse return buffer[0..child_setup_frame_length];
+    var frame_buffer: [exec_failure_frame_max]u8 = undefined;
+    const encoded = encodeExecFailedFrame(&frame_buffer, exec_frame);
+    @memcpy(buffer[child_setup_frame_length..][0..encoded.len], encoded);
+    return buffer[0 .. child_setup_frame_length + encoded.len];
+}
+
+test "setup signal: exec and setup outcomes are told apart" {
+    var buffer: [setup_signal_max]u8 = undefined;
+    try std.testing.expectEqual(SetupSignal.ready, parseSetupSignal(testSetupBytes(&buffer, null)));
+    // The child died before signalling readiness: a sandbox setup failure.
+    try std.testing.expectEqual(SetupSignal.setup_failed, parseSetupSignal(""));
+    // A bare exec-failure frame without readiness, a non-zero ready value, a
+    // truncated frame and trailing bytes are all setup failures.
+    var bare: [exec_failure_frame_max]u8 = undefined;
+    try std.testing.expectEqual(SetupSignal.setup_failed, parseSetupSignal(encodeExecFailedFrame(&bare, .{
+        .errno = 2,
+        .cause = .executable,
+        .candidate = 0,
+        .interpreter = "",
+    })));
+    try std.testing.expectEqual(SetupSignal.setup_failed, parseSetupSignal("R\x01\x00\x00\x00"));
+    const with_frame = testSetupBytes(&buffer, .{ .errno = 2, .cause = .executable, .candidate = 0, .interpreter = "/x" });
+    try std.testing.expectEqual(SetupSignal.setup_failed, parseSetupSignal(with_frame[0 .. with_frame.len - 1]));
+    var extended: [setup_signal_max + 1]u8 = undefined;
+    @memcpy(extended[0..with_frame.len], with_frame);
+    extended[with_frame.len] = 'R';
+    try std.testing.expectEqual(SetupSignal.setup_failed, parseSetupSignal(extended[0 .. with_frame.len + 1]));
+    // An unknown cause byte is rejected.
+    var bad_cause_buffer: [setup_signal_max]u8 = undefined;
+    const bad_cause = testSetupBytes(&bad_cause_buffer, .{ .errno = 2, .cause = .executable, .candidate = null, .interpreter = "" });
+    bad_cause_buffer[child_setup_frame_length + 5] = 9;
+    try std.testing.expectEqual(SetupSignal.setup_failed, parseSetupSignal(bad_cause));
+}
+
+test "setup signal round-trips ENOENT, EACCES, ENOEXEC and interpreter frames" {
+    const cases = [_]ExecFailedFrame{
+        .{ .errno = @intFromEnum(std.os.linux.E.NOENT), .cause = .executable, .candidate = null, .interpreter = "" },
+        .{ .errno = @intFromEnum(std.os.linux.E.ACCES), .cause = .executable, .candidate = 1, .interpreter = "" },
+        .{ .errno = @intFromEnum(std.os.linux.E.NOEXEC), .cause = .executable, .candidate = 0, .interpreter = "" },
+        .{ .errno = @intFromEnum(std.os.linux.E.NOENT), .cause = .elf_interpreter, .candidate = 0, .interpreter = "/lib/ld-linux-aarch64.so.1" },
+        .{ .errno = @intFromEnum(std.os.linux.E.NOENT), .cause = .script_interpreter, .candidate = 2, .interpreter = "/usr/bin/python3" },
+        .{ .errno = @intFromEnum(std.os.linux.E.NOENT), .cause = .interpreter, .candidate = 0, .interpreter = "" },
+    };
+    for (cases) |case| {
+        var buffer: [setup_signal_max]u8 = undefined;
+        const parsed = parseSetupSignal(testSetupBytes(&buffer, case)).exec_failed;
+        try std.testing.expectEqual(case.errno, parsed.errno);
+        try std.testing.expectEqual(case.cause, parsed.cause);
+        try std.testing.expectEqual(case.candidate, parsed.candidate);
+        try std.testing.expectEqualStrings(case.interpreter, parsed.interpreter);
+    }
+
+    // An over-long interpreter is truncated, never overflowing the pipe budget.
+    const long = [_]u8{'a'} ** (ExecFailure.max_interpreter_bytes + 10);
+    var buffer: [setup_signal_max]u8 = undefined;
+    const bytes = testSetupBytes(&buffer, .{ .errno = 2, .cause = .script_interpreter, .candidate = 0, .interpreter = &long });
+    try std.testing.expectEqual(setup_signal_max, bytes.len);
+    try std.testing.expect(setup_signal_max <= 4096);
+    try std.testing.expectEqual(ExecFailure.max_interpreter_bytes, parseSetupSignal(bytes).exec_failed.interpreter.len);
+}
+
+test "checkSetupSignal reports exec failures with the path that failed" {
+    const candidates = [_][:0]u8{
+        @constCast("/usr/local/bin/gcc"),
+        @constCast("/usr/bin/gcc"),
+    };
+    var failure: ExecFailure = .{};
+    try checkSetupSignal(.ready, &failure, "gcc", &candidates);
+    try std.testing.expectError(error.SandboxSetupFailed, checkSetupSignal(.setup_failed, &failure, "gcc", &candidates));
+
+    // No candidate exists: argv[0] as given.
+    try std.testing.expectError(error.ActionExecutableUnavailable, checkSetupSignal(.{ .exec_failed = .{
+        .errno = @intFromEnum(std.posix.E.NOENT),
+        .cause = .executable,
+        .candidate = null,
+        .interpreter = "",
+    } }, &failure, "gcc", &candidates));
+    try std.testing.expectEqualStrings("gcc", failure.path());
+    try std.testing.expectEqual(std.posix.E.NOENT, failure.errno);
+    try std.testing.expect(failure.interpreter() == null);
+
+    // The PATH candidate that exists is named, with its interpreter.
+    try std.testing.expectError(error.ActionExecutableUnavailable, checkSetupSignal(.{ .exec_failed = .{
+        .errno = @intFromEnum(std.posix.E.NOENT),
+        .cause = .elf_interpreter,
+        .candidate = 1,
+        .interpreter = "/lib64/ld-linux-x86-64.so.2",
+    } }, &failure, "gcc", &candidates));
+    try std.testing.expectEqualStrings("/usr/bin/gcc", failure.path());
+    try std.testing.expectEqual(ExecFailure.Cause.elf_interpreter, failure.cause);
+    try std.testing.expectEqualStrings("/lib64/ld-linux-x86-64.so.2", failure.interpreter().?);
+
+    // Without a sink the error is still distinct.
+    try std.testing.expectError(error.ActionExecutableUnavailable, checkSetupSignal(.{ .exec_failed = .{
+        .errno = @intFromEnum(std.posix.E.ACCES),
+        .cause = .executable,
+        .candidate = 0,
+        .interpreter = "",
+    } }, null, "gcc", &candidates));
+}
+
+fn testElfHeader(buffer: []u8, comptime is_64: bool, interpreter: ?[]const u8) []const u8 {
+    @memset(buffer, 0);
+    @memcpy(buffer[0..4], "\x7fELF");
+    buffer[4] = if (is_64) 2 else 1;
+    buffer[5] = 1;
+    const phoff: usize = if (is_64) 64 else 52;
+    const phentsize: usize = if (is_64) 56 else 32;
+    const strings = phoff + 2 * phentsize;
+    if (is_64) {
+        std.mem.writeInt(u64, buffer[32..40], phoff, .little);
+        std.mem.writeInt(u16, buffer[54..56], phentsize, .little);
+        std.mem.writeInt(u16, buffer[56..58], 2, .little);
+    } else {
+        std.mem.writeInt(u32, buffer[28..32], phoff, .little);
+        std.mem.writeInt(u16, buffer[42..44], phentsize, .little);
+        std.mem.writeInt(u16, buffer[44..46], 2, .little);
+    }
+    // First header: PT_PHDR; second: PT_INTERP or PT_LOAD.
+    std.mem.writeInt(u32, buffer[phoff..][0..4], 6, .little);
+    const second = buffer[phoff + phentsize ..][0..phentsize];
+    const value = interpreter orelse {
+        std.mem.writeInt(u32, second[0..4], 1, .little);
+        return buffer[0..strings];
+    };
+    std.mem.writeInt(u32, second[0..4], 3, .little);
+    if (is_64) {
+        std.mem.writeInt(u64, second[8..16], strings, .little);
+        std.mem.writeInt(u64, second[32..40], value.len + 1, .little);
+    } else {
+        std.mem.writeInt(u32, second[4..8], strings, .little);
+        std.mem.writeInt(u32, second[16..20], @intCast(value.len + 1), .little);
+    }
+    @memcpy(buffer[strings..][0..value.len], value);
+    buffer[strings + value.len] = 0;
+    return buffer[0 .. strings + value.len + 1];
+}
+
+test "a missing ELF interpreter is named from PT_INTERP" {
+    var buffer: [512]u8 = undefined;
+    const elf64 = classifyMissingInterpreter(testElfHeader(&buffer, true, "/lib/ld-linux-aarch64.so.1"));
+    try std.testing.expectEqual(ExecFailure.Cause.elf_interpreter, elf64.cause);
+    try std.testing.expectEqualStrings("/lib/ld-linux-aarch64.so.1", elf64.path);
+
+    const elf32 = classifyMissingInterpreter(testElfHeader(&buffer, false, "/lib/ld-linux.so.2"));
+    try std.testing.expectEqual(ExecFailure.Cause.elf_interpreter, elf32.cause);
+    try std.testing.expectEqualStrings("/lib/ld-linux.so.2", elf32.path);
+
+    // No PT_INTERP, or PT_INTERP beyond the bytes read: cause unknown.
+    try std.testing.expectEqual(ExecFailure.Cause.interpreter, classifyMissingInterpreter(testElfHeader(&buffer, true, null)).cause);
+    const full = testElfHeader(&buffer, true, "/lib/ld-linux-aarch64.so.1");
+    try std.testing.expectEqual(ExecFailure.Cause.interpreter, classifyMissingInterpreter(full[0 .. full.len - 4]).cause);
+    try std.testing.expectEqual(ExecFailure.Cause.interpreter, classifyMissingInterpreter("").cause);
+    try std.testing.expectEqual(ExecFailure.Cause.interpreter, classifyMissingInterpreter("\x7fELF\x02").cause);
+}
+
+test "a missing script interpreter is named from the #! line" {
+    const script = classifyMissingInterpreter("#!/usr/bin/python3 -u\nprint(1)\n");
+    try std.testing.expectEqual(ExecFailure.Cause.script_interpreter, script.cause);
+    try std.testing.expectEqualStrings("/usr/bin/python3", script.path);
+
+    const spaced = classifyMissingInterpreter("#! \t/nix/bin/bash\n");
+    try std.testing.expectEqualStrings("/nix/bin/bash", spaced.path);
+    try std.testing.expectEqual(ExecFailure.Cause.interpreter, classifyMissingInterpreter("#!\n").cause);
+}
+
+fn testExecFailure(errno: std.posix.E, cause: ExecFailure.Cause, path: []const u8, interpreter: []const u8) ExecFailure {
+    var failure: ExecFailure = .{ .errno = errno, .cause = cause };
+    failure.setPath(path);
+    failure.setInterpreter(interpreter);
+    return failure;
+}
+
+test "ExecFailure messages name the path, errno and missing interpreter" {
+    const cases = [_]struct { failure: ExecFailure, message: []const u8 }{
+        .{ .failure = testExecFailure(.NOENT, .executable, "/usr/bin/gcc", ""), .message = "cannot execute /usr/bin/gcc: ENOENT" },
+        .{ .failure = testExecFailure(.ACCES, .executable, "/workspace/tool", ""), .message = "cannot execute /workspace/tool: EACCES" },
+        .{ .failure = testExecFailure(.NOEXEC, .executable, "/workspace/tool", ""), .message = "cannot execute /workspace/tool: ENOEXEC" },
+        .{
+            .failure = testExecFailure(.NOENT, .elf_interpreter, "/workspace/tool", "/lib/ld-linux-aarch64.so.1"),
+            .message = "cannot execute /workspace/tool: ENOENT (ELF interpreter /lib/ld-linux-aarch64.so.1 not found)",
+        },
+        .{
+            .failure = testExecFailure(.NOENT, .script_interpreter, "/workspace/run.py", "/usr/bin/python3"),
+            .message = "cannot execute /workspace/run.py: ENOENT (script interpreter /usr/bin/python3 not found)",
+        },
+        .{
+            .failure = testExecFailure(.NOENT, .interpreter, "/workspace/tool", ""),
+            .message = "cannot execute /workspace/tool: ENOENT (the file exists; its interpreter was not found)",
+        },
+    };
+    for (cases) |case| {
+        const message = try case.failure.message(std.testing.allocator);
+        defer std.testing.allocator.free(message);
+        try std.testing.expectEqualStrings(case.message, message);
+    }
+}
+
+test "ExecFailure status is FAILED_PRECONDITION with matchable ErrorInfo in an ExecuteResponse" {
+    const failure = testExecFailure(.NOENT, .elf_interpreter, "/workspace/tool", "/lib/ld-linux-aarch64.so.1");
+    var owned = try failure.toStatus(std.testing.allocator);
+    defer owned.deinit(std.testing.allocator);
+
+    const response = reapi.ExecuteResponse{ .status = owned.status() };
+    const encoded = try reapi.encodeAlloc(std.testing.allocator, response);
+    defer std.testing.allocator.free(encoded);
+    var reader = @import("protobuf_wire.zig").Reader.init(encoded);
+    const decoded = try reapi.ExecuteResponse.decode(&reader);
+
+    const status = decoded.status.?;
+    try std.testing.expect(decoded.result == null);
+    try std.testing.expect(!decoded.cached_result);
+    try std.testing.expectEqual(reapi.StatusCode.failed_precondition, status.code);
+    try std.testing.expectEqualStrings(
+        "cannot execute /workspace/tool: ENOENT (ELF interpreter /lib/ld-linux-aarch64.so.1 not found)",
+        status.message,
+    );
+    try std.testing.expect(ExecFailure.matches(status));
+    const info = status.error_info.?;
+    try std.testing.expectEqualStrings("ACTION_EXECUTABLE_UNAVAILABLE", info.reason);
+    try std.testing.expectEqualStrings("actiond", info.domain);
+    try std.testing.expectEqualStrings("/workspace/tool", info.metadataValue("path").?);
+    try std.testing.expectEqualStrings("ENOENT", info.metadataValue("errno").?);
+    try std.testing.expectEqualStrings("elf_interpreter", info.metadataValue("cause").?);
+    try std.testing.expectEqualStrings("/lib/ld-linux-aarch64.so.1", info.metadataValue("interpreter").?);
+
+    // Without an interpreter there is no interpreter key.
+    var plain = try testExecFailure(.ACCES, .executable, "/usr/bin/gcc", "").toStatus(std.testing.allocator);
+    defer plain.deinit(std.testing.allocator);
+    const plain_bytes = try reapi.encodeAlloc(std.testing.allocator, plain.status());
+    defer std.testing.allocator.free(plain_bytes);
+    var plain_reader = @import("protobuf_wire.zig").Reader.init(plain_bytes);
+    const plain_status = try reapi.Status.decode(&plain_reader);
+    try std.testing.expect(ExecFailure.matches(plain_status));
+    try std.testing.expectEqualStrings("EACCES", plain_status.error_info.?.metadataValue("errno").?);
+    try std.testing.expect(plain_status.error_info.?.metadataValue("interpreter") == null);
+}
+
+test "ExecFailure.matches rejects missing inputs, sandbox failures and other ErrorInfo" {
+    const missing = try (reapi.PreconditionFailure{
+        .violations = &.{.{ .type = reapi.PreconditionFailure.missing, .subject = "blobs/abc/1" }},
+    }).toAny(std.testing.allocator);
+    defer std.testing.allocator.free(missing.value);
+    const other = try (reapi.ErrorInfo{ .reason = "OTHER", .domain = ExecFailure.domain }).toAny(std.testing.allocator);
+    defer std.testing.allocator.free(other.value);
+    const statuses = [_]reapi.Status{
+        .{ .code = .failed_precondition, .message = "missing input", .details = &.{missing} },
+        .{ .code = .internal, .message = "action sandbox setup failed" },
+        .{ .code = .failed_precondition, .details = &.{other} },
+    };
+    for (statuses) |status| {
+        const bytes = try reapi.encodeAlloc(std.testing.allocator, status);
+        defer std.testing.allocator.free(bytes);
+        var reader = @import("protobuf_wire.zig").Reader.init(bytes);
+        try std.testing.expect(!ExecFailure.matches(try reapi.Status.decode(&reader)));
+    }
+    // The right ErrorInfo under a different code does not match either.
+    var owned = try testExecFailure(.NOENT, .executable, "/usr/bin/gcc", "").toStatus(std.testing.allocator);
+    defer owned.deinit(std.testing.allocator);
+    var internal = owned.status();
+    internal.code = .internal;
+    const bytes = try reapi.encodeAlloc(std.testing.allocator, internal);
+    defer std.testing.allocator.free(bytes);
+    var reader = @import("protobuf_wire.zig").Reader.init(bytes);
+    try std.testing.expect(!ExecFailure.matches(try reapi.Status.decode(&reader)));
 }
 
 test "OwnedPipe disarms released and closed endpoints" {

@@ -17,6 +17,8 @@ pub const Options = struct {
     runtime_image_path: ?[]const u8 = null,
     cas_image_path: []const u8,
     format_cas_image: bool = false,
+    /// Appended to the kernel command line; each argument starts with a space.
+    extra_kernel_args: []const u8 = "",
     memory_mib: u64 = 512,
     cpu_count: u32 = 2,
     start_timeout_ms: u32 = 30_000,
@@ -40,6 +42,8 @@ pub const Machine = struct {
         defer if (runtime_image_path) |path| allocator.free(path);
         const cas_image_path = try absolutePathZ(io, allocator, options.cas_image_path);
         defer allocator.free(cas_image_path);
+        const extra_kernel_args = try allocator.dupeZ(u8, options.extra_kernel_args);
+        defer allocator.free(extra_kernel_args);
 
         var errbuf: [1024]u8 = [_]u8{0} ** 1024;
         const handle = actiond_vm_start(
@@ -48,6 +52,7 @@ pub const Machine = struct {
             if (runtime_image_path) |path| path.ptr else null,
             cas_image_path.ptr,
             if (options.format_cas_image) 1 else 0,
+            extra_kernel_args.ptr,
             options.memory_mib,
             options.cpu_count,
             options.start_timeout_ms,
@@ -143,6 +148,7 @@ extern fn actiond_vm_start(
     runtime_image_path: ?[*:0]const u8,
     cas_image_path: [*:0]const u8,
     format_cas_image: c_int,
+    extra_kernel_args: [*:0]const u8,
     memory_mib: u64,
     cpu_count: u32,
     start_timeout_ms: u32,

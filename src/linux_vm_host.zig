@@ -32,11 +32,14 @@ pub fn serve(
     const expects_firmware = std.mem.eql(u8, embedded_qemu.target_arch, "x86_64");
     if ((embedded_qemu.firmware_zstd != null) != expects_firmware) return error.InvalidQemuAssets;
 
-    std.log.info("starting QEMU VM kernel={s} initramfs={s} runtimes={s} cas={s}", .{
+    const extra_kernel_args = try vm_host.guestKernelArgs(allocator, options);
+    defer allocator.free(extra_kernel_args);
+    std.log.info("starting QEMU VM kernel={s} initramfs={s} runtimes={s} cas={s} kernel_args={s}", .{
         prepared.boot_kernel_path,
         prepared.boot_initramfs_path,
         prepared.assets.runtime_image,
         prepared.cas_image_path,
+        extra_kernel_args,
     });
     var machine = try qemu_vm.Machine.start(io, allocator, .{
         .qemu_system_name = embedded_qemu.qemu_system_name,
@@ -48,6 +51,7 @@ pub fn serve(
         .cas_image_path = prepared.cas_image_path,
         .firmware_path = if (embedded_qemu.firmware_zstd != null) qemu_vm.embedded_firmware_path else null,
         .format_cas_image = prepared.format_cas_image,
+        .extra_kernel_args = extra_kernel_args,
         .memory_mib = options.memory_mib,
         .cpu_count = options.cpus,
         .start_timeout_ms = options.start_timeout_ms,

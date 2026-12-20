@@ -11,6 +11,58 @@ const version: u8 = 1;
 pub const encoded_header_len = 18;
 const max_message_bytes = 512 * 1024 * 1024;
 pub const actiondfs_stats_method = "/actiond.internal.Guest/ActiondfsStats";
+/// Host to guest at startup (and after a guest restart): the upstream tunnel is
+/// enabled. Body: `encodeUpstreamConfig`. Response body: empty.
+pub const configure_upstream_method = "/actiond.internal.Guest/ConfigureUpstream";
+/// Debug: the guest dials the upstream through the tunnel, writes the request
+/// body, half-closes, and returns every byte read until EOF.
+pub const egress_echo_method = "/actiond.internal.Guest/EgressEcho";
+/// Host to guest right before the host stops the VM: write the guest's dirty
+/// pages (CAS blobs, ActionCache entries) to the disk image and freeze the CAS
+/// filesystem, so nothing is written after the flush. The guest cannot write
+/// to /cas afterwards. Body and response body: empty.
+pub const sync_method = "/actiond.internal.Guest/Sync";
+
+/// DNS names are at most 253 bytes; IPv6 literals are shorter.
+pub const max_upstream_host_len = 253;
+const upstream_config_port_len = 2;
+
+pub const UpstreamConfigError = error{InvalidUpstreamConfig};
+
+/// The upstream address the host tunnel dials. `host` is also the TLS SNI name.
+pub const UpstreamConfig = struct {
+    host: []const u8,
+    port: u16,
+
+    pub fn validate(self: UpstreamConfig) UpstreamConfigError!void {
+        if (self.port == 0) return error.InvalidUpstreamConfig;
+        if (self.host.len == 0 or self.host.len > max_upstream_host_len) return error.InvalidUpstreamConfig;
+        for (self.host) |c| {
+            if (c <= ' ' or c >= 0x7f) return error.InvalidUpstreamConfig;
+        }
+    }
+};
+
+pub const max_upstream_config_len = upstream_config_port_len + max_upstream_host_len;
+
+/// Wire form: port (u16 little-endian) followed by the host bytes.
+pub fn encodeUpstreamConfig(out: *[max_upstream_config_len]u8, config: UpstreamConfig) UpstreamConfigError![]const u8 {
+    try config.validate();
+    std.mem.writeInt(u16, out[0..upstream_config_port_len], config.port, .little);
+    @memcpy(out[upstream_config_port_len..][0..config.host.len], config.host);
+    return out[0 .. upstream_config_port_len + config.host.len];
+}
+
+/// Borrows `host` from `body`.
+pub fn decodeUpstreamConfig(body: []const u8) UpstreamConfigError!UpstreamConfig {
+    if (body.len <= upstream_config_port_len) return error.InvalidUpstreamConfig;
+    const config: UpstreamConfig = .{
+        .port = std.mem.readInt(u16, body[0..upstream_config_port_len], .little),
+        .host = body[upstream_config_port_len..],
+    };
+    try config.validate();
+    return config;
+}
 
 pub const CallKind = enum(u8) {
     unary = 0,
@@ -162,6 +214,34 @@ test "control protocol round-trips request envelope" {
     try std.testing.expectEqual(CallKind.unary, decoded.kind);
     try std.testing.expectEqualStrings(actiondfs_stats_method, decoded.method);
     try std.testing.expectEqualStrings("", decoded.body);
+}
+
+test "upstream config round-trips host and port" {
+    var buffer: [max_upstream_config_len]u8 = undefined;
+    const encoded = try encodeUpstreamConfig(&buffer, .{ .host = "remote.buildbuddy.io", .port = 443 });
+    try std.testing.expectEqual(@as(usize, 2 + "remote.buildbuddy.io".len), encoded.len);
+
+    const decoded = try decodeUpstreamConfig(encoded);
+    try std.testing.expectEqualStrings("remote.buildbuddy.io", decoded.host);
+    try std.testing.expectEqual(@as(u16, 443), decoded.port);
+
+    const longest = "a" ** max_upstream_host_len;
+    const decoded_longest = try decodeUpstreamConfig(try encodeUpstreamConfig(&buffer, .{ .host = longest, .port = 65535 }));
+    try std.testing.expectEqualStrings(longest, decoded_longest.host);
+    try std.testing.expectEqual(@as(u16, 65535), decoded_longest.port);
+}
+
+test "upstream config rejects empty, oversized and malformed values" {
+    var buffer: [max_upstream_config_len]u8 = undefined;
+    try std.testing.expectError(error.InvalidUpstreamConfig, encodeUpstreamConfig(&buffer, .{ .host = "", .port = 443 }));
+    try std.testing.expectError(error.InvalidUpstreamConfig, encodeUpstreamConfig(&buffer, .{ .host = "example.com", .port = 0 }));
+    try std.testing.expectError(error.InvalidUpstreamConfig, encodeUpstreamConfig(&buffer, .{ .host = "a" ** (max_upstream_host_len + 1), .port = 443 }));
+    try std.testing.expectError(error.InvalidUpstreamConfig, encodeUpstreamConfig(&buffer, .{ .host = "bad host", .port = 443 }));
+
+    try std.testing.expectError(error.InvalidUpstreamConfig, decodeUpstreamConfig(""));
+    try std.testing.expectError(error.InvalidUpstreamConfig, decodeUpstreamConfig(&.{ 0xbb, 0x01 }));
+    try std.testing.expectError(error.InvalidUpstreamConfig, decodeUpstreamConfig(&.{ 0x00, 0x00, 'h' }));
+    try std.testing.expectError(error.InvalidUpstreamConfig, decodeUpstreamConfig(&.{ 0xbb, 0x01, 'h', 0 }));
 }
 
 test "control protocol round-trips response envelope" {

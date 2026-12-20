@@ -3,6 +3,11 @@ const std = @import("std");
 const control_protocol = @import("control_protocol.zig");
 const control_transport_fd = @import("control_transport_fd.zig");
 const grpc_vsock_bridge = @import("grpc_vsock_bridge.zig");
+const guest_upstream = @import("guest_upstream.zig");
+const routing_policy = @import("routing_policy.zig");
+const runtime_defaults = @import("runtime_defaults.zig");
+const scheduler = @import("scheduler.zig");
+const upstream_tunnel = @import("upstream_tunnel.zig");
 const zstd = @import("zstd.zig");
 const zstd_test = if (builtin.is_test) @import("c") else struct {};
 
@@ -256,7 +261,84 @@ pub const ServeVmOptions = struct {
     start_timeout_ms: u32 = 30_000,
     connect_timeout_ms: u32 = 60_000,
     actiondfs_stats_path: ?[]const u8 = null,
+    /// Runtimes for actions whose platform omits `libc` / `requires-bash`.
+    runtime_defaults: runtime_defaults.RuntimeDefaults = .{},
+    /// `host:port` the guest may reach through the upstream tunnel. Null
+    /// disables the tunnel.
+    upstream: ?[]const u8 = null,
+    /// Debug: once the tunnel is up, have the guest send a payload through it
+    /// and expect it echoed back (point `upstream` at an echo server).
+    upstream_echo_check: bool = false,
+    /// TLS to the upstream (`--upstream-tls=on|off`). Off is plaintext h2c,
+    /// for tests and local stand-in upstreams only.
+    upstream_tls: bool = true,
+    /// Execution scheduler in the guest (hybrid task 3.2): `--scheduler=on|off`.
+    scheduler: bool = false,
+    /// Scheduler routing policy text, inline (`key = value` entries separated
+    /// by `;`; see `routing_policy.Policy.parse`). Null uses the default.
+    /// Inline only: it travels base64url-encoded on the kernel command line,
+    /// limited to `scheduler.CmdlineOptions.max_routing_policy_base64_len`.
+    routing_policy: ?[]const u8 = null,
+    /// What actions no routing-policy rule places get
+    /// (`--execution-mode=remote-first|local-first`); null keeps the guest
+    /// default, remote-first. Needs the scheduler.
+    execution_mode: ?routing_policy.ExecutionMode = null,
+    /// Local execution slots in the guest; null means one per guest CPU.
+    local_slots: ?u32 = null,
+    /// Queued `either` work spills to the upstream after waiting this long;
+    /// null keeps the default (2000), 0 disables.
+    spill_queue_wait_ms: ?u64 = null,
+    /// ... or when its invocation has more than this many queued; null means
+    /// twice the slot count, 0 disables.
+    spill_queue_depth: ?u32 = null,
+    /// How long uploaded input trees are trusted to stay upstream; null
+    /// keeps the default (1800).
+    remote_memo_ttl_s: ?u64 = null,
 };
+
+/// Guest options passed on the kernel command line, each with a leading
+/// space. Every host appends this one string after its own boot arguments;
+/// add new guest options here. Caller frees.
+pub fn guestKernelArgs(allocator: std.mem.Allocator, options: ServeVmOptions) ![]u8 {
+    const defaults = try options.runtime_defaults.kernelArgs(allocator);
+    defer allocator.free(defaults);
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, defaults);
+    if (options.scheduler) try out.appendSlice(allocator, " " ++ scheduler.cmdline_token);
+    const Keys = scheduler.CmdlineOptions;
+    if (options.routing_policy) |text| {
+        const encoder = Keys.base64.Encoder;
+        try out.print(allocator, " {s}=", .{Keys.routing_policy_key});
+        const encoded = try out.addManyAsSlice(allocator, encoder.calcSize(text.len));
+        _ = encoder.encode(encoded, text);
+    }
+    if (options.execution_mode) |mode| try out.print(allocator, " {s}={s}", .{ Keys.execution_mode_key, mode.name() });
+    if (options.local_slots) |value| try out.print(allocator, " {s}={d}", .{ Keys.local_slots_key, value });
+    if (options.spill_queue_wait_ms) |value| try out.print(allocator, " {s}={d}", .{ Keys.spill_wait_ms_key, value });
+    if (options.spill_queue_depth) |value| try out.print(allocator, " {s}={d}", .{ Keys.spill_depth_key, value });
+    if (options.remote_memo_ttl_s) |value| try out.print(allocator, " {s}={d}", .{ Keys.remote_memo_ttl_s_key, value });
+    if (options.upstream != null) try out.appendSlice(allocator, guest_upstream.kernelArg(if (options.upstream_tls) .tls else .plaintext));
+    return out.toOwnedSlice(allocator);
+}
+
+/// Rejects policy text the guest could not use: unparseable, or too long
+/// for the kernel command line once encoded.
+fn validateRoutingPolicy(text: []const u8) !void {
+    if (scheduler.CmdlineOptions.base64.Encoder.calcSize(text.len) > scheduler.CmdlineOptions.max_routing_policy_base64_len) {
+        return error.RoutingPolicyTooLong;
+    }
+    var buffer: [16 * 1024]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&buffer);
+    var policy = routing_policy.Policy.parse(fixed.allocator(), text, null) catch |err| switch (err) {
+        error.OutOfMemory => return error.RoutingPolicyTooLong,
+        else => return error.InvalidRoutingPolicy,
+    };
+    policy.deinit();
+}
+
+/// Every boolean serve-vm flag accepts the same words.
+const parseOnOff = parseBool;
 
 const ServeVmOption = enum {
     listen,
@@ -271,6 +353,18 @@ const ServeVmOption = enum {
     @"start-timeout-ms",
     @"connect-timeout-ms",
     @"actiondfs-stats-path",
+    @"default-libc",
+    @"default-shell",
+    upstream,
+    @"upstream-echo-check",
+    @"upstream-tls",
+    scheduler,
+    @"routing-policy",
+    @"execution-mode",
+    @"local-slots",
+    @"spill-queue-wait-ms",
+    @"spill-queue-depth",
+    @"remote-memo-ttl-s",
 };
 
 pub fn parseServeVmArgs(args: []const []const u8) !ServeVmOptions {
@@ -286,6 +380,8 @@ pub fn parseServeVmArgs(args: []const []const u8) !ServeVmOptions {
         const option = std.meta.stringToEnum(ServeVmOption, name) orelse return error.UnknownServeArgument;
         const value = if (equals) |index|
             arg[index + 1 ..]
+        else if (option == .@"upstream-echo-check")
+            "true"
         else value: {
             if (i >= args.len) return error.MissingServeArgumentValue;
             defer i += 1;
@@ -305,9 +401,37 @@ pub fn parseServeVmArgs(args: []const []const u8) !ServeVmOptions {
             .@"start-timeout-ms" => options.start_timeout_ms = try std.fmt.parseInt(u32, value, 10),
             .@"connect-timeout-ms" => options.connect_timeout_ms = try std.fmt.parseInt(u32, value, 10),
             .@"actiondfs-stats-path" => options.actiondfs_stats_path = value,
+            .@"default-libc" => options.runtime_defaults.libc = try runtime_defaults.parseLibc(value),
+            .@"default-shell" => options.runtime_defaults.shell = try runtime_defaults.parseShell(value),
+            .upstream => options.upstream = value,
+            .@"upstream-echo-check" => options.upstream_echo_check = try parseBool(value),
+            .@"upstream-tls" => options.upstream_tls = try parseBool(value),
+            .scheduler => options.scheduler = try parseOnOff(value),
+            .@"routing-policy" => {
+                try validateRoutingPolicy(value);
+                options.routing_policy = value;
+            },
+            .@"execution-mode" => options.execution_mode = routing_policy.ExecutionMode.parse(value) orelse return error.InvalidServeArgumentValue,
+            .@"local-slots" => options.local_slots = try std.fmt.parseInt(u32, value, 10),
+            .@"spill-queue-wait-ms" => options.spill_queue_wait_ms = try std.fmt.parseInt(u64, value, 10),
+            .@"spill-queue-depth" => options.spill_queue_depth = try std.fmt.parseInt(u32, value, 10),
+            .@"remote-memo-ttl-s" => options.remote_memo_ttl_s = try std.fmt.parseInt(u64, value, 10),
         }
     }
+    if (options.upstream) |upstream| {
+        _ = try upstream_tunnel.parseAddress(upstream);
+    } else if (options.upstream_echo_check) {
+        return error.UpstreamEchoCheckRequiresUpstream;
+    }
+    if (options.execution_mode != null and !options.scheduler) return error.ExecutionModeRequiresScheduler;
     return options;
+}
+
+/// `on`/`true`/`1` or `off`/`false`/`0`.
+fn parseBool(value: []const u8) !bool {
+    inline for (.{ "on", "true", "1" }) |word| if (std.mem.eql(u8, value, word)) return true;
+    inline for (.{ "off", "false", "0" }) |word| if (std.mem.eql(u8, value, word)) return false;
+    return error.InvalidServeArgumentValue;
 }
 
 pub fn prepareBootInitramfs(
@@ -449,6 +573,8 @@ pub fn serveGrpcBridge(
 ) !void {
     var fd_client = control_transport_fd.Client{ .opener = machine.opener() };
     defer fd_client.deinit(io);
+    var upstream_control: UpstreamControl = .{ .client = &fd_client, .allocator = allocator };
+    var tunnel: upstream_tunnel.Tunnel = undefined;
     var background_tasks: std.Io.Group = .init;
     defer background_tasks.cancel(io);
     if (options.actiondfs_stats_path) |path| {
@@ -456,7 +582,137 @@ pub fn serveGrpcBridge(
         errdefer allocator.free(stats_path);
         try background_tasks.concurrent(io, actiondfsStatsTask, .{ io, allocator, &fd_client, stats_path });
     }
+    if (installStopSignalHandlers()) {
+        try background_tasks.concurrent(io, stopOnSignalTask, .{ io, allocator, &fd_client });
+    }
+    if (options.upstream) |upstream| {
+        tunnel = .{
+            .upstream = try upstream_tunnel.parseAddress(upstream),
+            .control = upstream_control.control(),
+        };
+        try background_tasks.concurrent(io, upstream_tunnel.Tunnel.runFn(@TypeOf(machine)), .{ &tunnel, io, machine });
+        if (options.upstream_echo_check) {
+            try background_tasks.concurrent(io, upstreamEchoCheckTask, .{ io, allocator, &fd_client });
+        }
+    }
     return grpc_vsock_bridge.serve(io, options.listen, machine);
+}
+
+/// Set by the SIGTERM/SIGINT handler; read by `stopOnSignalTask`.
+var stop_requested = std.atomic.Value(bool).init(false);
+
+fn onStopSignal(_: std.posix.SIG) callconv(.c) void {
+    stop_requested.store(true, .release);
+}
+
+/// Routes SIGTERM and SIGINT to `stop_requested`, once: the handler resets
+/// itself (`SA_RESETHAND`), so a second signal while the guest flushes stops
+/// the process at once. False where signals do not exist.
+fn installStopSignalHandlers() bool {
+    if (comptime std.posix.Sigaction == void) return false;
+    const act: std.posix.Sigaction = .{
+        .handler = .{ .handler = onStopSignal },
+        .mask = std.posix.sigemptyset(),
+        .flags = std.posix.SA.RESETHAND,
+    };
+    std.posix.sigaction(.TERM, &act, null);
+    std.posix.sigaction(.INT, &act, null);
+    return true;
+}
+
+/// Stopping the host process stops the VM without a guest shutdown, losing
+/// whatever the guest had not written back to the CAS disk image yet (recent
+/// ActionCache entries and blobs, or torn ones). On SIGTERM or SIGINT, ask the
+/// guest to flush first, then exit.
+fn stopOnSignalTask(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    client: *control_transport_fd.Client,
+) std.Io.Cancelable!void {
+    while (!stop_requested.load(.acquire)) try io.sleep(.fromMilliseconds(100), .awake);
+    std.log.info("stopping: flushing the guest CAS", .{});
+    if (syncGuest(io, allocator, client)) |_| {
+        std.log.info("stopping: guest CAS flushed", .{});
+    } else |err| {
+        std.log.warn("stopping: guest flush failed: {s}", .{@errorName(err)});
+    }
+    std.process.exit(0);
+}
+
+fn syncGuest(io: std.Io, allocator: std.mem.Allocator, client: *control_transport_fd.Client) !void {
+    var response = try client.call(io, allocator, .{
+        .kind = .unary,
+        .method = control_protocol.sync_method,
+        .body = "",
+    });
+    defer response.deinit(allocator);
+    if (response.status != .ok) return error.GuestApplicationError;
+}
+
+/// Sends `ConfigureUpstream` over the control channel for the upstream tunnel.
+const UpstreamControl = struct {
+    client: *control_transport_fd.Client,
+    allocator: std.mem.Allocator,
+
+    fn control(self: *UpstreamControl) upstream_tunnel.Control {
+        return .{ .ctx = self, .configure = configure };
+    }
+
+    fn configure(ctx: *anyopaque, io: std.Io, upstream: control_protocol.UpstreamConfig) anyerror!void {
+        const self: *UpstreamControl = @ptrCast(@alignCast(ctx));
+        var body_buffer: [control_protocol.max_upstream_config_len]u8 = undefined;
+        const body = try control_protocol.encodeUpstreamConfig(&body_buffer, upstream);
+        var response = try self.client.call(io, self.allocator, .{
+            .kind = .unary,
+            .method = control_protocol.configure_upstream_method,
+            .body = body,
+        });
+        defer response.deinit(self.allocator);
+        if (response.status != .ok) {
+            std.log.warn("guest rejected ConfigureUpstream: {s}", .{response.body});
+            return error.GuestApplicationError;
+        }
+    }
+};
+
+const upstream_echo_payload = "actiond upstream tunnel echo check";
+const upstream_echo_timeout_ms = 120_000;
+
+/// Debug check for `--upstream-echo-check`: retries until the guest's
+/// `EgressEcho` round trip returns the payload unchanged, then logs the result.
+fn upstreamEchoCheckTask(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    client: *control_transport_fd.Client,
+) std.Io.Cancelable!void {
+    const started = std.Io.Clock.awake.now(io);
+    while (true) {
+        if (upstreamEchoCheck(io, allocator, client)) |_| {
+            std.log.info("upstream tunnel echo check ok bytes={d}", .{upstream_echo_payload.len});
+            return;
+        } else |err| {
+            const elapsed_ms = started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+            if (elapsed_ms >= upstream_echo_timeout_ms) {
+                std.log.err("upstream tunnel echo check failed: {s}", .{@errorName(err)});
+                return;
+            }
+        }
+        try io.sleep(.fromMilliseconds(500), .awake);
+    }
+}
+
+fn upstreamEchoCheck(io: std.Io, allocator: std.mem.Allocator, client: *control_transport_fd.Client) !void {
+    var response = try client.call(io, allocator, .{
+        .kind = .unary,
+        .method = control_protocol.egress_echo_method,
+        .body = upstream_echo_payload,
+    });
+    defer response.deinit(allocator);
+    if (response.status != .ok) {
+        std.log.debug("guest EgressEcho failed: {s}", .{response.body});
+        return error.GuestApplicationError;
+    }
+    if (!std.mem.eql(u8, response.body, upstream_echo_payload)) return error.UpstreamEchoMismatch;
 }
 
 fn actiondfsStatsTask(
@@ -489,17 +745,57 @@ fn writeActiondfsStatsSnapshot(
     if (response.status != .ok) return error.GuestApplicationError;
 
     try createParentDirs(io, path);
-    try std.Io.Dir.cwd().writeFile(io, .{
-        .sub_path = path,
-        .data = response.body,
+    try replaceFile(io, allocator, std.Io.Dir.cwd(), path, response.body);
+}
+
+/// Writes `data` to a sibling temp file and renames it over `path`, so a
+/// reader polling `path` (the e2e harness) never sees it empty or half written.
+fn replaceFile(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, path: []const u8, data: []const u8) !void {
+    const temp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{path});
+    defer allocator.free(temp_path);
+    try dir.writeFile(io, .{
+        .sub_path = temp_path,
+        .data = data,
         .flags = .{ .read = true, .permissions = .default_file },
     });
+    try dir.rename(temp_path, dir, path, io);
+}
+
+test "replaceFile replaces the whole file and leaves no temp file" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try replaceFile(io, std.testing.allocator, tmp.dir, "stats.txt", "first snapshot, longer\n");
+    try replaceFile(io, std.testing.allocator, tmp.dir, "stats.txt", "second\n");
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("second\n", try tmp.dir.readFile(io, "stats.txt", &buffer));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "stats.txt.tmp", .{}));
 }
 
 fn createParentDirs(io: std.Io, path: []const u8) !void {
     const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return;
     if (slash == 0) return;
     try std.Io.Dir.cwd().createDirPath(io, path[0..slash]);
+}
+
+test "SIGTERM requests a flushing stop once, then has its default action again" {
+    if (comptime std.posix.Sigaction == void) return error.SkipZigTest;
+    const default_action: std.posix.Sigaction = .{
+        .handler = .{ .handler = std.posix.SIG.DFL },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    defer std.posix.sigaction(.INT, &default_action, null);
+    defer stop_requested.store(false, .release);
+
+    try std.testing.expect(installStopSignalHandlers());
+    try std.testing.expect(!stop_requested.load(.acquire));
+    try std.posix.raise(.TERM);
+    try std.testing.expect(stop_requested.load(.acquire));
+
+    var current: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.TERM, null, &current);
+    try std.testing.expectEqual(std.posix.SIG.DFL, current.handler.handler);
 }
 
 test "parseServeVmArgs accepts VM flags" {
@@ -537,12 +833,250 @@ test "parseServeVmArgs accepts VM flags" {
     try std.testing.expectEqualStrings("/tmp/actiondfs_stats.txt", options.actiondfs_stats_path.?);
 }
 
+test "parseServeVmArgs leaves the upstream tunnel off by default" {
+    const options = try parseServeVmArgs(&.{});
+    try std.testing.expectEqual(@as(?[]const u8, null), options.upstream);
+    try std.testing.expect(!options.upstream_echo_check);
+}
+
+test "parseServeVmArgs accepts and validates --upstream" {
+    const options = try parseServeVmArgs(&.{ "--upstream", "remote.buildbuddy.io:443", "--upstream-echo-check", "--cpus=2" });
+    try std.testing.expectEqualStrings("remote.buildbuddy.io:443", options.upstream.?);
+    try std.testing.expect(options.upstream_echo_check);
+    try std.testing.expectEqual(@as(u32, 2), options.cpus);
+
+    const explicit = try parseServeVmArgs(&.{ "--upstream=[::1]:8982", "--upstream-echo-check=false" });
+    try std.testing.expectEqualStrings("[::1]:8982", explicit.upstream.?);
+    try std.testing.expect(!explicit.upstream_echo_check);
+
+    try std.testing.expectError(error.InvalidUpstreamAddress, parseServeVmArgs(&.{"--upstream=remote.buildbuddy.io"}));
+    try std.testing.expectError(error.InvalidUpstreamAddress, parseServeVmArgs(&.{"--upstream=:443"}));
+    try std.testing.expectError(error.UpstreamEchoCheckRequiresUpstream, parseServeVmArgs(&.{"--upstream-echo-check"}));
+    try std.testing.expectError(error.InvalidServeArgumentValue, parseServeVmArgs(&.{ "--upstream=h:1", "--upstream-echo-check=yes" }));
+}
+
+test "UpstreamControl sends ConfigureUpstream with the encoded address" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var fds: [2]std.posix.fd_t = undefined;
+    switch (std.posix.errno(std.posix.system.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds))) {
+        .SUCCESS => {},
+        else => return error.SkipZigTest,
+    }
+    const guest = try std.Thread.spawn(.{}, struct {
+        fn run(fd: std.posix.fd_t, status: control_protocol.Status) !void {
+            defer _ = std.posix.system.close(fd);
+            var frame: [control_protocol.encoded_header_len + 256]u8 = undefined;
+            try readExactForTest(fd, frame[0..control_protocol.encoded_header_len]);
+            const header = try control_protocol.decodeHeader(frame[0..control_protocol.encoded_header_len]);
+            const len = control_protocol.encoded_header_len + try header.payloadLen();
+            try readExactForTest(fd, frame[control_protocol.encoded_header_len..len]);
+            const request = try control_protocol.decodeRequest(frame[0..len]);
+            try std.testing.expectEqualStrings(control_protocol.configure_upstream_method, request.method);
+            const config = try control_protocol.decodeUpstreamConfig(request.body);
+            try std.testing.expectEqualStrings("remote.buildbuddy.io", config.host);
+            try std.testing.expectEqual(@as(u16, 443), config.port);
+            const response = try control_protocol.encodeResponseAlloc(std.testing.allocator, .{ .status = status, .body = "" });
+            defer std.testing.allocator.free(response);
+            if (std.posix.errno(std.posix.system.write(fd, response.ptr, response.len)) != .SUCCESS) return error.WriteFailed;
+        }
+    }.run, .{ fds[0], control_protocol.Status.ok });
+
+    const Opener = struct {
+        fd: std.posix.fd_t,
+        fn open(ctx: *anyopaque) !std.posix.fd_t {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.fd;
+        }
+    };
+    var opener: Opener = .{ .fd = fds[1] };
+    var client = control_transport_fd.Client{ .opener = .{ .ctx = &opener, .open = Opener.open } };
+    defer client.deinit(std.testing.io);
+    var control: UpstreamControl = .{ .client = &client, .allocator = std.testing.allocator };
+    const handle = control.control();
+    try handle.configure(handle.ctx, std.testing.io, try upstream_tunnel.parseAddress("remote.buildbuddy.io:443"));
+    guest.join();
+}
+
+fn readExactForTest(fd: std.posix.fd_t, buffer: []u8) !void {
+    var offset: usize = 0;
+    while (offset < buffer.len) {
+        const rc = std.posix.system.read(fd, buffer[offset..].ptr, buffer.len - offset);
+        if (std.posix.errno(rc) != .SUCCESS or rc == 0) return error.UnexpectedEof;
+        offset += @intCast(rc);
+    }
+}
+
 test "parseServeVmArgs permits embedded VM artifacts" {
     const options = try parseServeVmArgs(&.{});
     try std.testing.expectEqual(@as(?[]const u8, null), options.kernel);
     try std.testing.expectEqual(@as(?[]const u8, null), options.initramfs);
     try std.testing.expectError(error.MissingServeArgumentValue, parseServeVmArgs(&.{ "--kernel", "/tmp/Image", "--initramfs" }));
     try std.testing.expectError(error.UnknownServeArgument, parseServeVmArgs(&.{ "--kernel=/tmp/Image", "--initramfs=/tmp/initramfs", "--bad" }));
+}
+
+test "parseServeVmArgs sets runtime defaults" {
+    const none = try parseServeVmArgs(&.{});
+    try std.testing.expectEqual(@as(?[]const u8, null), none.runtime_defaults.libc);
+    try std.testing.expectEqual(@as(?[]const u8, null), none.runtime_defaults.shell);
+
+    const options = try parseServeVmArgs(&.{ "--default-libc=glibc2.35", "--default-shell", "bash" });
+    try std.testing.expectEqualStrings("glibc2.35", options.runtime_defaults.libc.?);
+    try std.testing.expectEqualStrings("bash", options.runtime_defaults.shell.?);
+
+    const explicit_none = try parseServeVmArgs(&.{ "--default-libc=glibc2.35", "--default-libc=none" });
+    try std.testing.expectEqual(@as(?[]const u8, null), explicit_none.runtime_defaults.libc);
+}
+
+test "parseServeVmArgs rejects unsupported runtime defaults at startup" {
+    try std.testing.expectError(error.UnsupportedLibcRuntime, parseServeVmArgs(&.{"--default-libc=glibc2.17"}));
+    try std.testing.expectError(error.UnsupportedLibcRuntime, parseServeVmArgs(&.{"--default-libc=musl"}));
+    try std.testing.expectError(error.UnsupportedShellRuntime, parseServeVmArgs(&.{"--default-shell=zsh"}));
+}
+
+test "the scheduler is off by default and --scheduler=on adds its guest token" {
+    const default_options = try parseServeVmArgs(&.{});
+    try std.testing.expect(!default_options.scheduler);
+    const default_args = try guestKernelArgs(std.testing.allocator, default_options);
+    defer std.testing.allocator.free(default_args);
+    try std.testing.expectEqualStrings("", default_args);
+
+    const on = try parseServeVmArgs(&.{"--scheduler=on"});
+    try std.testing.expect(on.scheduler);
+    const on_args = try guestKernelArgs(std.testing.allocator, on);
+    defer std.testing.allocator.free(on_args);
+    try std.testing.expectEqualStrings(" actiond.scheduler=1", on_args);
+
+    const off = try parseServeVmArgs(&.{ "--scheduler", "off" });
+    try std.testing.expect(!off.scheduler);
+    try std.testing.expectError(error.InvalidServeArgumentValue, parseServeVmArgs(&.{"--scheduler=yes"}));
+}
+
+test "guestKernelArgs carries runtime defaults and the scheduler together" {
+    const options = try parseServeVmArgs(&.{ "--default-libc=glibc2.35", "--default-shell=bash", "--scheduler=on" });
+    const args = try guestKernelArgs(std.testing.allocator, options);
+    defer std.testing.allocator.free(args);
+    try std.testing.expectEqualStrings(" actiond.default_libc=glibc2.35 actiond.default_shell=bash actiond.scheduler=1", args);
+
+    const parsed = try runtime_defaults.RuntimeDefaults.fromCmdline(args);
+    try std.testing.expectEqualStrings("glibc2.35", parsed.libc.?);
+    try std.testing.expectEqualStrings("bash", parsed.shell.?);
+    try std.testing.expect(scheduler.enabledByCmdline(args));
+}
+
+test "scheduler options travel to the guest only when set and round-trip" {
+    const none = try guestKernelArgs(std.testing.allocator, try parseServeVmArgs(&.{"--scheduler=on"}));
+    defer std.testing.allocator.free(none);
+    try std.testing.expectEqualStrings(" actiond.scheduler=1", none);
+    const defaults = scheduler.CmdlineOptions.parse(none);
+    try std.testing.expectEqual(@as(u32, 6), defaults.slotCount(6));
+    try std.testing.expectEqual(scheduler.Spill{ .max_queue_wait_ns = 2 * std.time.ns_per_s, .max_queue_depth = 12 }, defaults.spill(6));
+    try std.testing.expectEqual(@as(u64, 30 * std.time.ns_per_min), defaults.memoTtlNs());
+
+    const policy_text = "remote-only-mnemonic = CppCompile; remote-preferred-mnemonic = # tests run locally too";
+    const options = try parseServeVmArgs(&.{
+        "--scheduler=on",
+        "--routing-policy=" ++ policy_text,
+        "--local-slots=3",
+        "--spill-queue-wait-ms",
+        "0",
+        "--spill-queue-depth=5",
+        "--remote-memo-ttl-s=60",
+    });
+    const args = try guestKernelArgs(std.testing.allocator, options);
+    defer std.testing.allocator.free(args);
+    // One space-free token per option.
+    try std.testing.expect(std.mem.indexOf(u8, args, " actiond.local_slots=3 actiond.spill_wait_ms=0 actiond.spill_depth=5 actiond.remote_memo_ttl_s=60") != null);
+    try std.testing.expectEqual(@as(usize, 6), std.mem.count(u8, args, " "));
+
+    const parsed = scheduler.CmdlineOptions.parse(args);
+    try std.testing.expectEqual(@as(u32, 3), parsed.slotCount(6));
+    try std.testing.expectEqual(scheduler.Spill{ .max_queue_wait_ns = 0, .max_queue_depth = 5 }, parsed.spill(3));
+    try std.testing.expectEqual(@as(u64, 60 * std.time.ns_per_s), parsed.memoTtlNs());
+    var policy = try parsed.policy(std.testing.allocator);
+    defer policy.deinit();
+    try std.testing.expectEqual(@as(usize, 1), policy.remote_only_mnemonics.len);
+    try std.testing.expectEqualStrings("CppCompile", policy.remote_only_mnemonics[0]);
+    try std.testing.expectEqual(@as(usize, 0), policy.remote_preferred_mnemonics.len);
+    try std.testing.expectEqual(routing_policy.ExecutionMode.remote_first, policy.mode);
+}
+
+test "--execution-mode round-trips to the guest policy; remote-first without the flag" {
+    var default_policy = try scheduler.CmdlineOptions.parse(" actiond.scheduler=1").policy(std.testing.allocator);
+    defer default_policy.deinit();
+    try std.testing.expectEqual(routing_policy.ExecutionMode.remote_first, default_policy.mode);
+
+    inline for (.{ routing_policy.ExecutionMode.local_first, routing_policy.ExecutionMode.remote_first }) |mode| {
+        const options = try parseServeVmArgs(&.{ "--scheduler=on", "--execution-mode=" ++ comptime mode.name(), "--routing-policy=local-only-mnemonic=Javac" });
+        try std.testing.expectEqual(@as(?routing_policy.ExecutionMode, mode), options.execution_mode);
+        const args = try guestKernelArgs(std.testing.allocator, options);
+        defer std.testing.allocator.free(args);
+        try std.testing.expect(std.mem.indexOf(u8, args, " actiond.execution_mode=" ++ comptime mode.name()) != null);
+        var policy = try scheduler.CmdlineOptions.parse(args).policy(std.testing.allocator);
+        defer policy.deinit();
+        try std.testing.expectEqual(mode, policy.mode);
+        // The policy text still applies alongside the mode.
+        try std.testing.expectEqualStrings("Javac", policy.local_only_mnemonics[0]);
+    }
+
+    // A malformed guest value keeps the default.
+    try std.testing.expectEqual(routing_policy.ExecutionMode.remote_first, scheduler.CmdlineOptions.parse(" actiond.execution_mode=sideways").execution_mode);
+    try std.testing.expectError(error.InvalidServeArgumentValue, parseServeVmArgs(&.{ "--scheduler=on", "--execution-mode=remote_first" }));
+    // Without the scheduler the mode would do nothing.
+    try std.testing.expectError(error.ExecutionModeRequiresScheduler, parseServeVmArgs(&.{"--execution-mode=local-first"}));
+}
+
+test "serve-vm rejects routing policies the guest could not use" {
+    try std.testing.expectError(error.InvalidRoutingPolicy, parseServeVmArgs(&.{"--routing-policy=remote-only-colour = red"}));
+    try std.testing.expectError(error.InvalidRoutingPolicy, parseServeVmArgs(&.{"--routing-policy=CppCompile"}));
+    const long = "remote-only-mnemonic = " ++ "M" ** 800;
+    try std.testing.expectError(error.RoutingPolicyTooLong, parseServeVmArgs(&.{"--routing-policy=" ++ long}));
+    try std.testing.expectError(error.InvalidCharacter, parseServeVmArgs(&.{"--local-slots=many"}));
+}
+
+test "--upstream turns on the guest upstream, with TLS unless --upstream-tls=off" {
+    const without = try guestKernelArgs(std.testing.allocator, try parseServeVmArgs(&.{"--upstream-tls=off"}));
+    defer std.testing.allocator.free(without);
+    try std.testing.expectEqualStrings("", without);
+
+    const tls_options = try parseServeVmArgs(&.{"--upstream=remote.buildbuddy.io:443"});
+    try std.testing.expect(tls_options.upstream_tls);
+    const tls_args = try guestKernelArgs(std.testing.allocator, tls_options);
+    defer std.testing.allocator.free(tls_args);
+    try std.testing.expectEqualStrings(" actiond.upstream=tls", tls_args);
+    try std.testing.expectEqual(@as(?guest_upstream.Mode, .tls), try guest_upstream.modeFromCmdline(tls_args));
+
+    const plain_options = try parseServeVmArgs(&.{ "--upstream=127.0.0.1:8990", "--upstream-tls", "off", "--scheduler=on" });
+    const plain_args = try guestKernelArgs(std.testing.allocator, plain_options);
+    defer std.testing.allocator.free(plain_args);
+    try std.testing.expectEqualStrings(" actiond.scheduler=1 actiond.upstream=plaintext", plain_args);
+    try std.testing.expectEqual(@as(?guest_upstream.Mode, .plaintext), try guest_upstream.modeFromCmdline(plain_args));
+}
+
+test "boolean serve-vm flags all accept on/off, true/false and 1/0" {
+    for ([_][]const u8{ "on", "true", "1" }) |word| {
+        var buffers: [3][32]u8 = undefined;
+        const args = [_][]const u8{
+            "--upstream=h:1",
+            try std.fmt.bufPrint(&buffers[0], "--upstream-echo-check={s}", .{word}),
+            try std.fmt.bufPrint(&buffers[1], "--upstream-tls={s}", .{word}),
+            try std.fmt.bufPrint(&buffers[2], "--scheduler={s}", .{word}),
+        };
+        const options = try parseServeVmArgs(&args);
+        try std.testing.expect(options.upstream_echo_check and options.upstream_tls and options.scheduler);
+    }
+    for ([_][]const u8{ "off", "false", "0" }) |word| {
+        var buffers: [3][32]u8 = undefined;
+        const args = [_][]const u8{
+            "--upstream=h:1",
+            try std.fmt.bufPrint(&buffers[0], "--upstream-echo-check={s}", .{word}),
+            try std.fmt.bufPrint(&buffers[1], "--upstream-tls={s}", .{word}),
+            try std.fmt.bufPrint(&buffers[2], "--scheduler={s}", .{word}),
+        };
+        const options = try parseServeVmArgs(&args);
+        try std.testing.expect(!options.upstream_echo_check and !options.upstream_tls and !options.scheduler);
+    }
+    try std.testing.expectError(error.InvalidServeArgumentValue, parseServeVmArgs(&.{"--upstream-tls=yes"}));
 }
 
 test "materializeEmbeddedAsset caches bytes by digest" {

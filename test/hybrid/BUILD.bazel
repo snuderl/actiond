@@ -1,0 +1,100 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load(":hybrid.bzl", "hybrid_action")
+
+# Targets for the hybrid execution scenarios in tools/e2e.sh. Every scenario
+# passes --define=hybrid_salt=<scenario> so its action digests are fresh.
+
+# Remote-only by mnemonic (the primary's policy lists HybridRemoteOnly).
+hybrid_action(
+    name = "remote_produce",
+    srcs = ["input.txt"],
+    mnemonic = "HybridRemoteOnly",
+)
+
+# Runs on the primary and reads the output only the upstream produced.
+hybrid_action(
+    name = "local_consume",
+    srcs = [":remote_produce"],
+    mnemonic = "HybridLocal",
+)
+
+# Remote-only by target label (the policy lists this label as a prefix).
+hybrid_action(
+    name = "remote_by_label",
+    srcs = ["input.txt"],
+    mnemonic = "HybridLabel",
+)
+
+# Plain local work that must still succeed when a remote-only action fails.
+hybrid_action(
+    name = "local_independent",
+    srcs = ["input.txt"],
+    mnemonic = "HybridLocal",
+)
+
+# Pinned to the primary by the policy's local-only-mnemonic.
+hybrid_action(
+    name = "local_pinned",
+    srcs = ["input.txt"],
+    mnemonic = "HybridLocalOnly",
+)
+
+# Exits 3 on the upstream (bash). Re-run on the primary it would fail
+# differently ("cannot execute /bin/bash"), so a wrong local retry shows.
+genrule(
+    name = "fails_remote",
+    outs = ["fails_remote.txt"],
+    cmd = "echo \"salt=$(hybrid_salt)\" > $@; exit 3",
+)
+
+# Trivial actions for the wide remote-first run.
+[
+    hybrid_action(
+        name = "wide_%d" % i,
+        mnemonic = "HybridWide",
+    )
+    for i in range(1, 201)
+]
+
+# argv[0] is /bin/bash and the target sets no requires-bash property: only a
+# worker started with --default-shell=bash can run it.
+genrule(
+    name = "needs_bash",
+    outs = ["needs_bash.txt"],
+    cmd = "echo \"bash=$${BASH_VERSION} salt=$(hybrid_salt)\" > $@",
+)
+
+# TestRunner is remote-preferred by default.
+sh_test(
+    name = "hybrid_test",
+    srcs = ["hybrid_test.sh"],
+    exec_properties = {"requires-bash": ""},
+)
+
+# Independent slow actions for the spill and fairness scenarios.
+[
+    hybrid_action(
+        name = "slow_%d" % i,
+        mnemonic = "HybridSlow",
+        sleep_ms = 2000,
+    )
+    for i in range(1, 7)
+]
+
+[
+    hybrid_action(
+        name = "heavy_a_%d" % i,
+        mnemonic = "HybridHeavy",
+        sleep_ms = 1500,
+    )
+    for i in range(1, 9)
+]
+
+[
+    hybrid_action(
+        name = "heavy_b_%d" % i,
+        mnemonic = "HybridHeavy",
+        sleep_ms = 1500,
+    )
+    for i in range(1, 9)
+]

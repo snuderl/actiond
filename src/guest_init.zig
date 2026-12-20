@@ -64,7 +64,7 @@ pub fn run(io: std.Io) !void {
     try configureOpenFileLimit();
 
     var buffer: [256]u8 = undefined;
-    var stderr_writer = std.Io.File.stderr().writer(io, &buffer);
+    var stderr_writer = std.Io.File.stderr().writerStreaming(io, &buffer);
     const stderr = &stderr_writer.interface;
 
     for (mounts) |mount_spec| {
