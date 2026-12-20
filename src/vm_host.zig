@@ -4,6 +4,8 @@ const control_protocol = @import("control_protocol.zig");
 const control_transport_fd = @import("control_transport_fd.zig");
 const grpc_vsock_bridge = @import("grpc_vsock_bridge.zig");
 const guest_upstream = @import("guest_upstream.zig");
+const cas_eviction = @import("cas_eviction.zig");
+const root_lock = @import("root_lock.zig");
 const routing_policy = @import("routing_policy.zig");
 const runtime_defaults = @import("runtime_defaults.zig");
 const scheduler = @import("scheduler.zig");
@@ -36,6 +38,8 @@ pub const ResolvedAssets = struct {
 
 pub const PreparedVm = struct {
     root_dir: std.Io.Dir,
+    /// Exclusive for as long as this daemon runs (`root_lock`).
+    root_lock: ?root_lock.Lock = null,
     assets: ResolvedAssets = .{},
     cas_image_path: []const u8 = "",
     owned_cas_image_path: ?[]u8 = null,
@@ -50,6 +54,7 @@ pub const PreparedVm = struct {
         if (self.owned_boot_kernel_path) |path| allocator.free(path);
         self.assets.deinit(allocator);
         if (self.owned_cas_image_path) |path| allocator.free(path);
+        if (self.root_lock) |*lock| lock.release(io);
         self.root_dir.close(io);
         self.* = undefined;
     }
@@ -81,6 +86,21 @@ pub fn prepareVmStorage(
         .root_dir = try std.Io.Dir.cwd().createDirPathOpen(io, options.root, .{}),
     };
     errdefer prepared.deinit(io, allocator);
+
+    // Before anything under the root is touched: the CAS image, the
+    // materialized assets and the guest state belong to one daemon.
+    var holder_pid: ?u32 = null;
+    prepared.root_lock = root_lock.acquire(io, prepared.root_dir, &holder_pid) catch |err| {
+        // (Not under test: an error log fails the test that provokes it.)
+        if (err == error.RootInUse and !builtin.is_test) {
+            if (holder_pid) |pid| {
+                std.log.err("--root {s} is in use by another actiond (pid {d}); stop it first or pick another --root", .{ options.root, pid });
+            } else {
+                std.log.err("--root {s} is in use by another actiond; stop it first or pick another --root", .{options.root});
+            }
+        }
+        return err;
+    };
 
     if (options.cas_image) |path| {
         prepared.cas_image_path = path;
@@ -294,6 +314,13 @@ pub const ServeVmOptions = struct {
     /// How long uploaded input trees are trusted to stay upstream; null
     /// keeps the default (1800).
     remote_memo_ttl_s: ?u64 = null,
+    /// Guest CAS eviction cap (`--cas-max-size=<N>%|<bytes>[KMGT]`), of
+    /// the CAS image; null keeps the guest default (80%).
+    cas_max_size: ?cas_eviction.Cap = null,
+    /// Blobs and cache entries used more recently than this are not
+    /// evicted unless the disk is critically full; null keeps the guest
+    /// default (10800, three hours).
+    cas_min_age_s: ?u32 = null,
 };
 
 /// Guest options passed on the kernel command line, each with a leading
@@ -319,6 +346,9 @@ pub fn guestKernelArgs(allocator: std.mem.Allocator, options: ServeVmOptions) ![
     if (options.spill_queue_depth) |value| try out.print(allocator, " {s}={d}", .{ Keys.spill_depth_key, value });
     if (options.remote_memo_ttl_s) |value| try out.print(allocator, " {s}={d}", .{ Keys.remote_memo_ttl_s_key, value });
     if (options.upstream != null) try out.appendSlice(allocator, guest_upstream.kernelArg(if (options.upstream_tls) .tls else .plaintext));
+    const EvictionKeys = cas_eviction.CmdlineOptions;
+    if (options.cas_max_size) |cap| try out.print(allocator, " {s}={f}", .{ EvictionKeys.cap_key, cap });
+    if (options.cas_min_age_s) |value| try out.print(allocator, " {s}={d}", .{ EvictionKeys.min_age_key, value });
     return out.toOwnedSlice(allocator);
 }
 
@@ -365,6 +395,8 @@ const ServeVmOption = enum {
     @"spill-queue-wait-ms",
     @"spill-queue-depth",
     @"remote-memo-ttl-s",
+    @"cas-max-size",
+    @"cas-min-age-s",
 };
 
 pub fn parseServeVmArgs(args: []const []const u8) !ServeVmOptions {
@@ -416,6 +448,8 @@ pub fn parseServeVmArgs(args: []const []const u8) !ServeVmOptions {
             .@"spill-queue-wait-ms" => options.spill_queue_wait_ms = try std.fmt.parseInt(u64, value, 10),
             .@"spill-queue-depth" => options.spill_queue_depth = try std.fmt.parseInt(u32, value, 10),
             .@"remote-memo-ttl-s" => options.remote_memo_ttl_s = try std.fmt.parseInt(u64, value, 10),
+            .@"cas-max-size" => options.cas_max_size = cas_eviction.Cap.parse(value) catch return error.InvalidServeArgumentValue,
+            .@"cas-min-age-s" => options.cas_min_age_s = try std.fmt.parseInt(u32, value, 10),
         }
     }
     if (options.upstream) |upstream| {
@@ -778,6 +812,24 @@ fn createParentDirs(io: std.Io, path: []const u8) !void {
     try std.Io.Dir.cwd().createDirPath(io, path[0..slash]);
 }
 
+test "prepareVmStorage locks the root against a second daemon until it is released" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const root = try absoluteSubPath(io, allocator, tmp.dir, "root");
+    defer allocator.free(root);
+
+    var first = try prepareVmStorage(io, allocator, .{ .root = root, .cas_image_size_mib = 1 });
+    // A second daemon on the same root, whatever its port, is refused before
+    // it touches the CAS image.
+    try std.testing.expectError(error.RootInUse, prepareVmStorage(io, allocator, .{ .root = root, .listen = "127.0.0.1:1", .cas_image_size_mib = 1 }));
+    first.deinit(io, allocator);
+
+    var second = try prepareVmStorage(io, allocator, .{ .root = root, .cas_image_size_mib = 1 });
+    second.deinit(io, allocator);
+}
+
 test "SIGTERM requests a flushing stop once, then has its default action again" {
     if (comptime std.posix.Sigaction == void) return error.SkipZigTest;
     const default_action: std.posix.Sigaction = .{
@@ -950,6 +1002,26 @@ test "the scheduler is off by default and --scheduler=on adds its guest token" {
     const off = try parseServeVmArgs(&.{ "--scheduler", "off" });
     try std.testing.expect(!off.scheduler);
     try std.testing.expectError(error.InvalidServeArgumentValue, parseServeVmArgs(&.{"--scheduler=yes"}));
+}
+
+test "CAS eviction options travel to the guest only when set and round-trip" {
+    const none = try guestKernelArgs(std.testing.allocator, try parseServeVmArgs(&.{}));
+    defer std.testing.allocator.free(none);
+    try std.testing.expect(std.mem.indexOf(u8, none, "actiond.cas_") == null);
+
+    inline for (.{ .{ "64M", cas_eviction.Cap{ .bytes = 64 << 20 } }, .{ "50%", cas_eviction.Cap{ .percent = 50 } } }) |case| {
+        const options = try parseServeVmArgs(&.{ "--cas-max-size=" ++ case[0], "--cas-min-age-s", "5" });
+        try std.testing.expectEqual(case[1], options.cas_max_size.?);
+        const args = try guestKernelArgs(std.testing.allocator, options);
+        defer std.testing.allocator.free(args);
+        const parsed = cas_eviction.CmdlineOptions.parse(args);
+        try std.testing.expectEqual(case[1], parsed.cap);
+        try std.testing.expectEqual(@as(u32, 5), parsed.min_age_s);
+    }
+    for ([_][]const u8{ "--cas-max-size=0", "--cas-max-size=101%", "--cas-max-size=lots" }) |arg| {
+        try std.testing.expectError(error.InvalidServeArgumentValue, parseServeVmArgs(&.{arg}));
+    }
+    try std.testing.expectError(error.InvalidCharacter, parseServeVmArgs(&.{"--cas-min-age-s=soon"}));
 }
 
 test "guestKernelArgs carries runtime defaults and the scheduler together" {

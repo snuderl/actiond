@@ -98,3 +98,28 @@ sh_test(
     )
     for i in range(1, 9)
 ]
+
+# CAS eviction scenarios: 40 producers of 1 MiB outputs and 40 consumers of
+# them (256 KiB each), salted separately (--define=evict_gen_salt=...,
+# --define=evict_use_salt=...) so a scenario can keep the producers and
+# rerun only the consumers.
+[
+    hybrid_action(
+        name = "evict_gen_%d" % i,
+        mnemonic = "HybridEvict",
+        pad_bytes = 1048576,
+        salt_var = "evict_gen_salt",
+    )
+    for i in range(1, 41)
+]
+
+[
+    hybrid_action(
+        name = "evict_use_%d" % i,
+        srcs = [":evict_gen_%d" % i],
+        mnemonic = "HybridEvict",
+        pad_bytes = 262144,
+        salt_var = "evict_use_salt",
+    )
+    for i in range(1, 41)
+]

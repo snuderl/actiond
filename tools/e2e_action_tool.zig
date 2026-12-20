@@ -17,6 +17,10 @@ const Options = struct {
     expect_network_blocked: bool = false,
     expect_loopback: bool = false,
     expect_localhost_hosts: bool = false,
+    /// Bytes of pseudo-random data appended to `out_file`, derived from the
+    /// inputs and `pad_seed` (for CAS eviction scenarios that need volume).
+    pad_bytes: usize = 0,
+    pad_seed: []const u8 = "",
     scans: std.ArrayListUnmanaged([]const u8) = .empty,
     extra_out_files: std.ArrayListUnmanaged([]const u8) = .empty,
     out_symlinks: std.ArrayListUnmanaged(OutputSymlink) = .empty,
@@ -56,7 +60,7 @@ pub fn main(init: std.process.Init) !void {
     for (options.scans.items) |path| try hashPath(io, allocator, cwd, path, &hash);
     const value = hash.final();
 
-    if (options.out_file) |path| try writeSummary(io, allocator, cwd, path, value, options.scans.items.len);
+    if (options.out_file) |path| try writeSummary(io, allocator, cwd, path, value, options.scans.items.len, options.pad_bytes, options.pad_seed);
     if (options.out_dir) |path| try writeTree(io, allocator, cwd, path, value, options.out_count);
     for (options.extra_out_files.items, 0..) |path, i| try writeGeneratedFile(io, allocator, cwd, path, value, i);
     for (options.out_symlinks.items) |link| {
@@ -149,6 +153,14 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) !Options {
             options.expect_loopback = true;
         } else if (std.mem.eql(u8, arg, "--expect-localhost-hosts")) {
             options.expect_localhost_hosts = true;
+        } else if (std.mem.eql(u8, arg, "--pad-bytes")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgumentValue;
+            options.pad_bytes = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--pad-seed")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgumentValue;
+            options.pad_seed = args[i];
         } else {
             return error.UnknownArgument;
         }
@@ -673,10 +685,17 @@ fn writeSummary(
     path: []const u8,
     value: u64,
     input_count: usize,
+    pad_bytes: usize,
+    pad_seed: []const u8,
 ) !void {
     try createParentDirs(io, root, path);
-    const bytes = try std.fmt.allocPrint(allocator, "inputs={d}\nhash={x}\n", .{ input_count, value });
+    const summary = try std.fmt.allocPrint(allocator, "inputs={d}\nhash={x}\n", .{ input_count, value });
+    defer allocator.free(summary);
+    const bytes = try allocator.alloc(u8, summary.len + pad_bytes);
     defer allocator.free(bytes);
+    @memcpy(bytes[0..summary.len], summary);
+    var prng = std.Random.DefaultPrng.init(value ^ std.hash.Wyhash.hash(0, pad_seed));
+    prng.random().bytes(bytes[summary.len..]);
     try writeDefaultFile(io, root, path, bytes);
 }
 
@@ -1326,6 +1345,26 @@ test "parseArgs accepts network and cgroup checks" {
     try std.testing.expect(options.expect_cgroup_limits);
     try std.testing.expectEqual(@as(usize, 1), options.extra_out_files.items.len);
     try std.testing.expectEqualStrings("out/a.txt", options.extra_out_files.items[0]);
+}
+
+test "the summary is padded with data that depends on the seed" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var options = try parseArgs(std.testing.allocator, &.{ "--pad-bytes", "4096", "--pad-seed", "a" });
+    defer options.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 4096), options.pad_bytes);
+    try writeSummary(io, std.testing.allocator, tmp.dir, "a.txt", 7, 0, options.pad_bytes, "a");
+    try writeSummary(io, std.testing.allocator, tmp.dir, "a2.txt", 7, 0, options.pad_bytes, "a");
+    try writeSummary(io, std.testing.allocator, tmp.dir, "b.txt", 7, 0, options.pad_bytes, "b");
+    var buffers: [3][8192]u8 = undefined;
+    const a = try tmp.dir.readFile(io, "a.txt", &buffers[0]);
+    const a2 = try tmp.dir.readFile(io, "a2.txt", &buffers[1]);
+    const b = try tmp.dir.readFile(io, "b.txt", &buffers[2]);
+    try std.testing.expectEqual(@as(usize, "inputs=0\nhash=7\n".len + 4096), a.len);
+    try std.testing.expect(std.mem.startsWith(u8, a, "inputs=0\nhash=7\n"));
+    try std.testing.expectEqualSlices(u8, a, a2);
+    try std.testing.expect(!std.mem.eql(u8, a, b));
 }
 
 test "parseArgs accepts filesystem checks and declared output symlinks" {

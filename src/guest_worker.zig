@@ -1,16 +1,19 @@
 const builtin = @import("builtin");
 const std = @import("std");
+const build_options = @import("actiond_build_options");
 const action_cache = @import("action_cache.zig");
 const action_executor = @import("action_executor.zig");
 const blob_fetch = @import("blob_fetch.zig");
 const bytestream_service = @import("bytestream_service.zig");
 const cas = @import("cas.zig");
+const cas_eviction = @import("cas_eviction.zig");
 const control_protocol = @import("control_protocol.zig");
 const egress = @import("egress.zig");
 const execution_service = @import("execution_service.zig");
 const grpc_http2_server = @import("grpc_http2_server.zig");
 const guest_upstream = @import("guest_upstream.zig");
 const input_prefetch = @import("input_prefetch.zig");
+const invocation_stats = @import("invocation_stats.zig");
 const persistent_worker = @import("persistent_worker.zig");
 const reapi_dispatch = @import("reapi_dispatch.zig");
 const remote_execute = @import("remote_execute.zig");
@@ -34,6 +37,15 @@ pub const guest_worker_root_path = "/work/" ++ guest_worker_root_name;
 
 /// The running guest's pool, for the stats control method.
 var guest_worker_pool: ?*persistent_worker.Pool = null;
+/// The running guest's CAS evictor, for the stats and Sync control methods.
+var guest_evictor: ?*cas_eviction.Evictor = null;
+
+const actiondfs_proc_reclaim_path = "/proc/" ++ build_options.actiondfs_fstype ++ "_reclaim";
+
+fn probeCasSpace(ctx: ?*anyopaque, _: std.Io) ?cas_eviction.Space {
+    const dir: *const std.Io.Dir = @ptrCast(@alignCast(ctx.?));
+    return cas_eviction.statfsSpace(dir.*);
+}
 /// The running guest's upstream tunnel, for the upstream control methods.
 var guest_egress: ?*egress.Tunnel = null;
 
@@ -78,7 +90,17 @@ pub fn run(io: std.Io) !void {
     var ac_dir = try cas_dir.createDirPathOpen(io, "ac", .{});
     defer ac_dir.close(io);
     try action_cache.Store.init(ac_dir).ensureLayout(io);
-    var cas_presence_index = staged_cas_index.Index{};
+
+    // Every store below shares one eviction tracker; the evictor starts
+    // once the presence index and the pre-fetch memo exist.
+    var cas_tracker = cas_eviction.Tracker.init(allocator);
+    defer cas_tracker.deinit();
+    var blob_store = cas.Store.initReady(cas_dir);
+    blob_store.tracker = &cas_tracker;
+    var result_store = action_cache.Store.initReady(ac_dir);
+    result_store.tracker = &cas_tracker;
+    result_store.blobs = blob_store;
+    var cas_presence_index = staged_cas_index.Index{ .tracker = &cas_tracker };
     defer cas_presence_index.deinit(io, allocator);
 
     var cmdline_buffer: [4096]u8 = undefined;
@@ -100,7 +122,7 @@ pub fn run(io: std.Io) !void {
     guest_worker_pool = &worker_pool;
     logGuestInfo(io, "linux-actiond guest persistent workers max={d}\n", .{worker_pool.config.max_workers});
 
-    const execution_options = try action_executor.prepareExecuteOptions(io, allocator, cas.Store.initReady(cas_dir), .{
+    const execution_options = try action_executor.prepareExecuteOptions(io, allocator, blob_store, .{
         .allow_kvm = true,
         .runtime_root_path = "/runtimes",
         .runtime_defaults = defaults,
@@ -112,19 +134,40 @@ pub fn run(io: std.Io) !void {
     });
 
     // Idle until `server.upstream` is set.
-    var blob_fetcher = blob_fetch.Fetcher.init(allocator, cas.Store.initReady(cas_dir), &cas_presence_index, .{});
+    var blob_fetcher = blob_fetch.Fetcher.init(allocator, blob_store, &cas_presence_index, .{});
     defer blob_fetcher.deinit(io);
     var input_memo = input_prefetch.Memo.init(allocator);
     defer input_memo.deinit();
+    // Per-invocation build summaries (`darwin-actiond stats`).
+    var invocations = invocation_stats.Registry.init(allocator, .{});
+    defer invocations.deinit();
+
+    const eviction_options = cas_eviction.CmdlineOptions.parse(cmdline);
+    var evictor = cas_eviction.Evictor.init(
+        allocator,
+        &cas_tracker,
+        blob_store,
+        cas_eviction.Policy.resolve(eviction_options.cap, eviction_options.min_age_s, cas_eviction.statfsSpace(cas_dir)),
+    );
+    evictor.ac_root = ac_dir;
+    evictor.presence_index = &cas_presence_index;
+    evictor.memo = &input_memo;
+    evictor.space_probe = .{ .ctx = &cas_dir, .probe = probeCasSpace };
+    evictor.actiondfs_reclaim_path = actiondfs_proc_reclaim_path;
+    evictor.attach();
+    guest_evictor = &evictor;
+    const evictor_thread = try std.Thread.spawn(.{}, cas_eviction.Evictor.run, .{ &evictor, io });
+    evictor_thread.detach();
 
     var server: reapi_dispatch.Server = .{
-        .store = cas.Store.initReady(cas_dir),
-        .action_cache_store = action_cache.Store.initReady(ac_dir),
+        .store = blob_store,
+        .action_cache_store = result_store,
         .cas_presence_index = &cas_presence_index,
         .work_root = action_work_dir,
         .execution_options = execution_options.options,
         .blob_fetcher = &blob_fetcher,
         .input_memo = &input_memo,
+        .invocations = &invocations,
     };
     // Upstream tunnel: `guest_egress.?.dialer()` reaches the host's `--upstream`
     // once the host sends ConfigureUpstream.
@@ -173,7 +216,12 @@ fn wireHybridExecution(io: std.Io, allocator: std.mem.Allocator, server: *reapi_
     var cmdline_buffer: [4096]u8 = undefined;
     const cmdline = std.Io.Dir.cwd().readFile(io, "/proc/cmdline", &cmdline_buffer) catch "";
     // Upstream cache read-through (`actiond.upstream=` from serve-vm --upstream).
-    if (guest_egress) |tunnel| server.upstream = guest_upstream.wireGuest(io, allocator, cmdline, tunnel.dialer());
+    if (guest_egress) |tunnel| server.upstream = guest_upstream.wireGuest(io, allocator, cmdline, tunnel.dialer(), server.invocations);
+    // Upstream hits are recorded locally and name blobs only the upstream
+    // holds: a lookup that cannot ask it keeps such entries.
+    if (server.upstream != null) {
+        if (server.action_cache_store) |*store| store.may_reference_upstream = true;
+    }
 
     if (!scheduler.enabledByCmdline(cmdline)) return;
     const work_root = server.work_root orelse return;
@@ -221,6 +269,8 @@ fn wireHybridExecution(io: std.Io, allocator: std.mem.Allocator, server: *reapi_
         .spill = spill,
         .router = guest_policy_router.router(),
         .result_store = server.action_cache_store,
+        .invocations = server.invocations,
+        .eviction = server.store.tracker,
     });
     server.scheduler = &guest_scheduler;
     guest_scheduler_enabled = true;
@@ -384,6 +434,8 @@ pub fn dispatchControlRequest(
     }
     if (request.kind == .unary and std.mem.eql(u8, request.method, control_protocol.sync_method)) {
         if (request.body.len != 0) return error.InvalidCallKind;
+        // LRU order for the next boot's scan.
+        if (guest_evictor) |evictor| evictor.persistAccessTimes(io);
         if (comptime builtin.os.tag == .linux) syncAndFreezeCas();
         return try allocator.alloc(u8, 0);
     }
@@ -435,8 +487,59 @@ fn readActiondfsStats(io: std.Io, allocator: std.mem.Allocator) ![]u8 {
     if (guest_worker_pool) |pool| try pool.appendStats(io, allocator, &out);
     if (guest_scheduler_enabled) try guest_scheduler.appendStats(io, allocator, &out);
     if (guest_remote_enabled) try guest_remote_backend.appendStats(io, allocator, &out);
+    if (guest_evictor) |evictor| try cas_eviction.appendStats(evictor.tracker, allocator, &out);
     try guest_upstream.appendGuestStats(allocator, &out);
+    var status_buffer: [4096]u8 = undefined;
+    var meminfo_buffer: [4096]u8 = undefined;
+    const status = std.Io.Dir.cwd().readFile(io, "/proc/self/status", &status_buffer) catch "";
+    const meminfo = std.Io.Dir.cwd().readFile(io, "/proc/meminfo", &meminfo_buffer) catch "";
+    try appendGuestProcessStats(allocator, status, meminfo, &out);
     return try out.toOwnedSlice(allocator);
+}
+
+/// Thread count and memory of the guest worker process and the guest, from
+/// `/proc/self/status` and `/proc/meminfo`; a field the text lacks is left out.
+fn appendGuestProcessStats(allocator: std.mem.Allocator, status: []const u8, meminfo: []const u8, out: *std.ArrayListUnmanaged(u8)) !void {
+    const fields = [_]struct { text: []const u8, key: []const u8, name: []const u8 }{
+        .{ .text = status, .key = "Threads:", .name = "guest_process_threads" },
+        .{ .text = status, .key = "VmRSS:", .name = "guest_process_rss_kib" },
+        .{ .text = status, .key = "VmHWM:", .name = "guest_process_rss_peak_kib" },
+        .{ .text = meminfo, .key = "MemTotal:", .name = "guest_mem_total_kib" },
+        .{ .text = meminfo, .key = "MemAvailable:", .name = "guest_mem_available_kib" },
+    };
+    for (fields) |field| {
+        const value = procField(field.text, field.key) orelse continue;
+        try out.print(allocator, "{s} {d}\n", .{ field.name, value });
+    }
+}
+
+fn procField(text: []const u8, key: []const u8) ?u64 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, key)) continue;
+        var values = std.mem.tokenizeAny(u8, line[key.len..], " \t");
+        return std.fmt.parseInt(u64, values.next() orelse return null, 10) catch null;
+    }
+    return null;
+}
+
+test "guest worker reports its threads and memory from proc" {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+    try appendGuestProcessStats(
+        std.testing.allocator,
+        "Name:\tlinux-actiond\nVmHWM:\t  204800 kB\nVmRSS:\t  102400 kB\nThreads:\t517\n",
+        "MemTotal:       25165824 kB\nMemFree: 1 kB\nMemAvailable:   20000000 kB\n",
+        &out,
+    );
+    try std.testing.expectEqualStrings(
+        "guest_process_threads 517\nguest_process_rss_kib 102400\nguest_process_rss_peak_kib 204800\nguest_mem_total_kib 25165824\nguest_mem_available_kib 20000000\n",
+        out.items,
+    );
+
+    out.clearRetainingCapacity();
+    try appendGuestProcessStats(std.testing.allocator, "Threads:\tmany\n", "", &out);
+    try std.testing.expectEqualStrings("", out.items);
 }
 
 fn appendProcFile(io: std.Io, allocator: std.mem.Allocator, path: []const u8, out: *std.ArrayListUnmanaged(u8)) !void {

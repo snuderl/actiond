@@ -13,8 +13,10 @@ const execution_service = @import("execution_service.zig");
 const grpc_call = @import("grpc_call.zig");
 const grpc_record = @import("grpc_record.zig");
 const input_prefetch = @import("input_prefetch.zig");
+const invocation_stats = @import("invocation_stats.zig");
 const protobuf = @import("protobuf_wire.zig");
 const reapi = @import("reapi.zig");
+const request_metadata = @import("request_metadata.zig");
 const scheduler = @import("scheduler.zig");
 const staged_cas_index = @import("staged_cas_index.zig");
 const tree_service = @import("tree_service.zig");
@@ -53,6 +55,9 @@ pub const Server = struct {
     blob_fetcher: ?*blob_fetch.Fetcher = null,
     /// Subtrees known to be local, for input pre-fetch (hybrid task 2.5).
     input_memo: ?*input_prefetch.Memo = null,
+    /// Per-invocation build summary counters; null counts nothing and
+    /// answers `admin_stats_method` with an empty report.
+    invocations: ?*invocation_stats.Registry = null,
 
     pub fn init(store: cas.Store) Server {
         return .{ .store = store };
@@ -66,6 +71,18 @@ pub const Server = struct {
     ) ![]u8 {
         const method = call.method;
         const payload = try singlePayload(call.body);
+
+        if (std.mem.eql(u8, method, invocation_stats.admin_stats_method)) {
+            var report: std.ArrayListUnmanaged(u8) = .empty;
+            defer report.deinit(allocator);
+            if (self.invocations) |registry| try registry.appendReport(io, allocator, &report);
+            const message = try invocation_stats.encodeResponse(allocator, report.items);
+            defer allocator.free(message);
+            return try grpc_record.encodeAlloc(allocator, .{ .payload = message });
+        }
+
+        var tracked = self.track(io, allocator, call);
+        defer tracked.end();
 
         if (std.mem.eql(u8, method, capabilities_get)) {
             var reader = protobuf.Reader.init(payload);
@@ -93,6 +110,9 @@ pub const Server = struct {
             var reader = protobuf.Reader.init(payload);
             var request = try reapi.BatchUpdateBlobsRequest.decodeOwned(allocator, &reader);
             defer request.deinit(allocator);
+            var uploaded: u64 = 0;
+            for (request.requests) |item| uploaded += item.data.len;
+            tracked.add(.bytes_uploaded, uploaded);
             var response = try cache_service.batchUpdateBlobsWithIndex(
                 io,
                 allocator,
@@ -110,6 +130,9 @@ pub const Server = struct {
             defer request.deinit(allocator);
             var result = try cache_service.batchReadBlobsUnion(io, allocator, self.store, self.readThrough(call, request.instance_name), request);
             defer result.deinit(allocator);
+            var downloaded: u64 = 0;
+            for (result.response.responses) |item| downloaded += item.data.len;
+            tracked.add(.bytes_downloaded, downloaded);
             return try encodeResponse(allocator, result.response);
         }
 
@@ -118,8 +141,13 @@ pub const Server = struct {
             var reader = protobuf.Reader.init(payload);
             const request = try reapi.GetActionResultRequest.decode(&reader);
             const origin = self.upstreamOrigin(call, request.instance_name);
+            tracked.add(.ac_lookups, 1);
             var entry = try action_cache_service.getActionResultUnion(io, allocator, result_store, origin, request);
             defer entry.deinit(allocator);
+            switch (entry.source) {
+                .local => tracked.add(.ac_hits_local, 1),
+                .upstream => tracked.add(.ac_hits_upstream, 1),
+            }
             // Entries may come from the upstream: relay their bytes as stored.
             if (origin != null) return try grpc_record.encodeAlloc(allocator, .{ .payload = entry.bytes });
             return try encodeResponse(allocator, entry.result);
@@ -162,12 +190,16 @@ pub const Server = struct {
         const request_record = call.body;
         const writer = call.writer orelse return error.MissingResponseWriter;
         const cancellation = call.cancellation;
+        var tracked = self.track(io, allocator, call);
+        defer tracked.end();
         if (std.mem.eql(u8, method, bytestream_read)) {
             const payload = try singlePayload(request_record);
             var reader = protobuf.Reader.init(payload);
             const request = try bytestream.ReadRequest.decode(&reader);
+            var counting = CountingWriter{ .inner = writer };
+            defer tracked.add(.bytes_downloaded, counting.bytes);
             // The instance name is taken from the resource name.
-            return try bytestream_service.writeReadGrpcRecordsReadThrough(io, allocator, self.store, self.readThrough(call, ""), request, writer);
+            return try bytestream_service.writeReadGrpcRecordsReadThrough(io, allocator, self.store, self.readThrough(call, ""), request, counting.writer());
         }
 
         if (std.mem.eql(u8, method, cas_get_tree)) {
@@ -182,6 +214,7 @@ pub const Server = struct {
             const work_root = self.work_root orelse return error.UnsupportedMethod;
             var reader = protobuf.Reader.init(payload);
             const request = try reapi.ExecuteRequest.decode(&reader);
+            tracked.add(.execute_requests, 1);
             if (self.scheduler) |execution_scheduler| return try execution_scheduler.execute(io, allocator, call, request);
             var operation = try execution_service.executeOperation(
                 io,
@@ -203,6 +236,11 @@ pub const Server = struct {
             defer operation.deinit(allocator);
             const response = try encodeResponse(allocator, operation.operation);
             defer allocator.free(response);
+            // Without the scheduler every Execute runs here; count it the
+            // way the scheduler counts its outcomes.
+            const summary = scheduler.OperationSummary.parse(response[grpc_record.header_len..]) orelse scheduler.OperationSummary{};
+            if (summary.cached_result) tracked.countExecution(.cache_hits) else tracked.countExecution(.local);
+            if (summary.status_code != .ok or summary.exit_code != 0) tracked.countExecution(.failures);
             return try writer.writeAll(io, allocator, response);
         }
 
@@ -212,6 +250,67 @@ pub const Server = struct {
         }
 
         return error.UnsupportedMethod;
+    }
+
+    /// Notes the call in the invocation registry until `Tracked.end`.
+    fn track(self: Server, io: std.Io, allocator: std.mem.Allocator, call: grpc_call.Call) Tracked {
+        const registry = self.invocations orelse return .{ .io = io, .allocator = allocator };
+        const metadata = request_metadata.fromContext(allocator, call.ctx);
+        registry.begin(io, metadata.metadata.tool_invocation_id);
+        return .{ .registry = registry, .io = io, .allocator = allocator, .metadata = metadata };
+    }
+};
+
+/// One call's invocation, for the per-invocation counters.
+const Tracked = struct {
+    registry: ?*invocation_stats.Registry = null,
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    metadata: request_metadata.Decoded = .{},
+
+    fn id(self: *const Tracked) []const u8 {
+        return self.metadata.metadata.tool_invocation_id;
+    }
+
+    fn add(self: *const Tracked, comptime field: invocation_stats.RequestField, n: u64) void {
+        const registry = self.registry orelse return;
+        registry.add(self.io, self.id(), field, n);
+    }
+
+    fn countExecution(self: *const Tracked, comptime field: invocation_stats.ExecutionField) void {
+        const registry = self.registry orelse return;
+        registry.countExecution(self.io, self.id(), field);
+    }
+
+    fn end(self: *Tracked) void {
+        if (self.registry) |registry| registry.end(self.io, self.id());
+        self.metadata.deinit(self.allocator);
+    }
+};
+
+/// Counts the bytes written through it (gRPC records, for ByteStream.Read).
+const CountingWriter = struct {
+    inner: body_sink.Writer,
+    bytes: u64 = 0,
+
+    fn writer(self: *CountingWriter) body_sink.Writer {
+        return .{
+            .ctx = self,
+            .write_all = writeAll,
+            .write_file_with_prefix = if (self.inner.canWriteFileWithPrefix()) writeFileWithPrefix else null,
+        };
+    }
+
+    fn writeAll(ctx: *anyopaque, io: std.Io, allocator: std.mem.Allocator, bytes: []const u8) anyerror!void {
+        const self: *CountingWriter = @ptrCast(@alignCast(ctx));
+        try self.inner.writeAll(io, allocator, bytes);
+        self.bytes += bytes.len;
+    }
+
+    fn writeFileWithPrefix(ctx: *anyopaque, io: std.Io, allocator: std.mem.Allocator, prefix: []const u8, handle: std.Io.File.Handle, offset: u64, len: usize) anyerror!void {
+        const self: *CountingWriter = @ptrCast(@alignCast(ctx));
+        try self.inner.writeFileWithPrefix(io, allocator, prefix, handle, offset, len);
+        self.bytes += prefix.len + len;
     }
 };
 
@@ -557,4 +656,97 @@ test "Server dispatches cached Execute operation" {
     const execute_response = try reapi.ExecuteResponse.decode(&execute_response_reader);
     try std.testing.expect(execute_response.cached_result);
     try std.testing.expectEqual(@as(i32, 0), execute_response.result.?.exit_code);
+}
+
+fn invocationContext(allocator: std.mem.Allocator, invocation: []const u8) !grpc_call.RequestContext {
+    var writer = protobuf.Writer.init(allocator);
+    defer writer.deinit();
+    try writer.writeStringField(3, invocation);
+    var encoded: [256]u8 = undefined;
+    var ctx = grpc_call.RequestContext{};
+    try ctx.capture(allocator, grpc_call.request_metadata_header, std.base64.standard.Encoder.encode(&encoded, writer.writtenBytes()));
+    return ctx;
+}
+
+test "Server counts each invocation's cache lookups, executions and bytes, and reports them" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cas_dir = try tmp.dir.createDirPathOpen(io, "cas", .{});
+    defer cas_dir.close(io);
+    var ac_dir = try tmp.dir.createDirPathOpen(io, "ac", .{});
+    defer ac_dir.close(io);
+    var work_dir = try tmp.dir.createDirPathOpen(io, "work", .{});
+    defer work_dir.close(io);
+
+    var registry = invocation_stats.Registry.init(allocator, .{});
+    defer registry.deinit();
+    const server: Server = .{
+        .store = cas.Store.init(cas_dir),
+        .action_cache_store = action_cache.Store.init(ac_dir),
+        .work_root = work_dir,
+        .invocations = &registry,
+    };
+    var ctx = try invocationContext(allocator, "build-1");
+    defer ctx.deinit(allocator);
+    const call = struct {
+        fn f(context: *const grpc_call.RequestContext, method: []const u8, body: []const u8, writer: ?body_sink.Writer) grpc_call.Call {
+            return .{ .method = method, .body = body, .ctx = context, .writer = writer };
+        }
+    }.f;
+
+    // 7 bytes up, then read back whole (7) and from offset 3 (a record
+    // carrying "load").
+    const digest = cas.Digest.fromBytes("payload");
+    var hash: [64]u8 = undefined;
+    const update = try encodeRequest(allocator, reapi.BatchUpdateBlobsRequest{ .requests = &.{.{ .digest = digest.toReapi(&hash), .data = "payload" }} });
+    defer allocator.free(update);
+    allocator.free(try server.handleUnary(io, allocator, call(&ctx, cas_batch_update_blobs, update, null)));
+    const read = try encodeRequest(allocator, reapi.BatchReadBlobsRequest{ .digests = &.{digest.toReapi(&hash)} });
+    defer allocator.free(read);
+    allocator.free(try server.handleUnary(io, allocator, call(&ctx, cas_batch_read_blobs, read, null)));
+    const read_name = try std.fmt.allocPrint(allocator, "blobs/{s}/{d}", .{ digest.formatHex(&hash), digest.size_bytes });
+    defer allocator.free(read_name);
+    const stream_read = try encodeRequest(allocator, bytestream.ReadRequest{ .resource_name = read_name, .read_offset = 3 });
+    defer allocator.free(stream_read);
+    var records: std.ArrayListUnmanaged(u8) = .empty;
+    defer records.deinit(allocator);
+    var list_writer = body_sink.ArrayListWriter{ .out = &records };
+    try server.handleServerStreamingResponse(io, allocator, call(&ctx, bytestream_read, stream_read, list_writer.writer()));
+
+    // A miss, then a local hit; a cached Execute without the scheduler.
+    const action_digest = cas.Digest.fromBytes("counted action");
+    const get = try encodeRequest(allocator, reapi.GetActionResultRequest{ .action_digest = action_digest.toReapi(&hash) });
+    defer allocator.free(get);
+    try std.testing.expectError(error.FileNotFound, server.handleUnary(io, allocator, call(&ctx, ac_get_action_result, get, null)));
+    try server.action_cache_store.?.put(io, allocator, action_digest, .{ .exit_code = 0 });
+    allocator.free(try server.handleUnary(io, allocator, call(&ctx, ac_get_action_result, get, null)));
+    const execute = try encodeRequest(allocator, reapi.ExecuteRequest{ .action_digest = action_digest.toReapi(&hash) });
+    defer allocator.free(execute);
+    records.clearRetainingCapacity();
+    try server.handleServerStreamingResponse(io, allocator, call(&ctx, execution_execute, execute, list_writer.writer()));
+
+    const counters = registry.counters(io, "build-1").?;
+    try std.testing.expectEqual(invocation_stats.ExecutionCounters{ .cache_hits = 1 }, counters.execution);
+    try std.testing.expectEqual(@as(u64, 1), counters.requests.execute_requests);
+    try std.testing.expectEqual(@as(u64, 2), counters.requests.ac_lookups);
+    try std.testing.expectEqual(@as(u64, 1), counters.requests.ac_hits_local);
+    try std.testing.expectEqual(@as(u64, 0), counters.requests.ac_hits_upstream);
+    try std.testing.expectEqual(@as(u64, 7), counters.requests.bytes_uploaded);
+    // 7 from BatchReadBlobs plus the ByteStream record (5-byte gRPC header,
+    // protobuf framing and "load").
+    try std.testing.expect(counters.requests.bytes_downloaded > 7 + 4);
+
+    // The admin method reports it, with no call in flight.
+    const admin = try grpc_record.encodeAlloc(allocator, .{ .payload = "" });
+    defer allocator.free(admin);
+    const response = try server.handleUnary(io, allocator, testCall(invocation_stats.admin_stats_method, admin, null));
+    defer allocator.free(response);
+    var report = try invocation_stats.parseReport(allocator, try invocation_stats.decodeResponse(try singlePayload(response)));
+    defer report.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), report.invocations.len);
+    try std.testing.expectEqualStrings("build-1", report.invocations[0].id);
+    try std.testing.expectEqual(@as(u32, 0), report.invocations[0].in_flight);
+    try std.testing.expectEqual(counters, report.invocations[0].counters);
 }

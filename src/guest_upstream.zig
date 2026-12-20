@@ -30,6 +30,7 @@ const body_sink = @import("body_sink.zig");
 const egress = @import("egress.zig");
 const grpc_client = @import("grpc_client.zig");
 const http2_client = @import("http2_client.zig");
+const invocation_stats = @import("invocation_stats.zig");
 const reapi = @import("reapi.zig");
 const tls_stream = @import("tls_stream.zig");
 const upstream = @import("upstream.zig");
@@ -131,6 +132,8 @@ pub const GuestUpstream = struct {
     availability: upstream.Availability,
     recent_misses: upstream.RecentMisses = .{},
     stats: Stats = .{},
+    /// Bytes to and from the upstream, per invocation of the calling request.
+    invocations: ?*invocation_stats.Registry = null,
 
     /// Guards the lazy construction below.
     mutex: Io.Mutex = .init,
@@ -238,6 +241,19 @@ pub const GuestUpstream = struct {
         return stream.socket.handle;
     }
 
+    /// The stats line: the call counters, then the connections dialed so far
+    /// and open now (both 0 before `onConfigured`). Without a newline.
+    pub fn formatStats(self: *GuestUpstream, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try self.stats.format(writer);
+        var dialed: u64 = 0;
+        var open: usize = 0;
+        if (self.ready.load(.acquire)) {
+            dialed = self.grpc.client.connectAttempts();
+            open = self.grpc.client.connectionCount();
+        }
+        try writer.print(" connections_dialed={d} connections_open={d}", .{ dialed, open });
+    }
+
     /// The configured client's interface, or null before `onConfigured`.
     fn inner(self: *GuestUpstream) ?upstream.Upstream {
         if (!self.ready.load(.acquire)) return null;
@@ -267,8 +283,13 @@ pub const GuestUpstream = struct {
         return result;
     }
 
-    fn received(self: *GuestUpstream, bytes: usize) void {
+    fn received(self: *GuestUpstream, options: upstream.CallOptions, bytes: usize) void {
         _ = self.stats.bytes_received.fetchAdd(bytes, .monotonic);
+        if (self.invocations) |registry| registry.addFor(self.io, options.ctx, .upstream_bytes_fetched, bytes);
+    }
+
+    fn sent(self: *GuestUpstream, options: upstream.CallOptions, bytes: u64) void {
+        if (self.invocations) |registry| registry.addFor(self.io, options.ctx, .upstream_bytes_uploaded, bytes);
     }
 
     const vtable: upstream.Upstream.VTable = .{
@@ -287,7 +308,7 @@ pub const GuestUpstream = struct {
         const client = try self.begin(.get_action_result);
         const result = self.end(.get_action_result, client.vtable.getActionResult(client.ptr, io, allocator, options, request));
         if (result) |maybe| {
-            if (maybe) |bytes| self.received(bytes.len);
+            if (maybe) |bytes| self.received(options, bytes.len);
         } else |_| {}
         return result;
     }
@@ -303,7 +324,9 @@ pub const GuestUpstream = struct {
         const client = try self.begin(.batch_read_blobs);
         const result = self.end(.batch_read_blobs, client.vtable.batchReadBlobs(client.ptr, io, allocator, options, digests));
         if (result) |reads| {
-            for (reads) |read| self.received(read.data.len);
+            var total: usize = 0;
+            for (reads) |read| total += read.data.len;
+            self.received(options, total);
         } else |_| {}
         return result;
     }
@@ -311,20 +334,29 @@ pub const GuestUpstream = struct {
     fn readBlob(ptr: *anyopaque, io: Io, allocator: Allocator, options: upstream.CallOptions, digest: reapi.Digest, sink: body_sink.Writer) upstream.Error!void {
         const self = fromPtr(ptr);
         const client = try self.begin(.read_blob);
-        var counting: CountingSink = .{ .inner = sink, .stats = &self.stats };
+        var counting: CountingSink = .{ .inner = sink };
+        defer self.received(options, counting.bytes);
         return self.end(.read_blob, client.vtable.readBlob(client.ptr, io, allocator, options, digest, counting.writer()));
     }
 
     fn batchUpdateBlobs(ptr: *anyopaque, io: Io, allocator: Allocator, options: upstream.CallOptions, blobs: []const upstream.UploadBlob, status_out: []reapi.StatusCode) upstream.Error!void {
         const self = fromPtr(ptr);
         const client = try self.begin(.batch_update_blobs);
-        return self.end(.batch_update_blobs, client.vtable.batchUpdateBlobs(client.ptr, io, allocator, options, blobs, status_out));
+        const result = self.end(.batch_update_blobs, client.vtable.batchUpdateBlobs(client.ptr, io, allocator, options, blobs, status_out));
+        if (result) |_| {
+            var total: u64 = 0;
+            for (blobs) |blob| total += blob.data.len;
+            self.sent(options, total);
+        } else |_| {}
+        return result;
     }
 
     fn writeBlob(ptr: *anyopaque, io: Io, allocator: Allocator, options: upstream.CallOptions, digest: reapi.Digest, source: *Io.Reader) upstream.Error!void {
         const self = fromPtr(ptr);
         const client = try self.begin(.write_blob);
-        return self.end(.write_blob, client.vtable.writeBlob(client.ptr, io, allocator, options, digest, source));
+        const result = self.end(.write_blob, client.vtable.writeBlob(client.ptr, io, allocator, options, digest, source));
+        if (result) |_| self.sent(options, @intCast(@max(digest.size_bytes, 0))) else |_| {}
+        return result;
     }
 
     fn execute(ptr: *anyopaque, io: Io, allocator: Allocator, options: upstream.CallOptions, request: upstream.ExecuteRequest, sink: upstream.OperationSink) upstream.Error!void {
@@ -342,7 +374,7 @@ pub const GuestUpstream = struct {
 
 const CountingSink = struct {
     inner: body_sink.Writer,
-    stats: *Stats,
+    bytes: usize = 0,
 
     fn writer(self: *CountingSink) body_sink.Writer {
         return .{ .ctx = self, .write_all = writeAll };
@@ -351,7 +383,7 @@ const CountingSink = struct {
     fn writeAll(ctx: *anyopaque, io: Io, allocator: Allocator, bytes: []const u8) anyerror!void {
         const self: *CountingSink = @ptrCast(@alignCast(ctx));
         try self.inner.writeAll(io, allocator, bytes);
-        _ = self.stats.bytes_received.fetchAdd(bytes.len, .monotonic);
+        self.bytes += bytes.len;
     }
 };
 
@@ -360,17 +392,21 @@ const CountingSink = struct {
 var guest_instance: GuestUpstream = undefined;
 var guest_instance_upstream: upstream.Upstream = undefined;
 var guest_instance_set = std.atomic.Value(bool).init(false);
+/// Outside `GuestUpstream`, which tests build on the stack: 1.3 MB of slots.
+var guest_blob_presence: upstream.BlobPresence = .{};
 
 /// Builds the guest's upstream when the kernel command line asks for one and
 /// returns it for `reapi_dispatch.Server.upstream`; null otherwise. Call once.
-pub fn wireGuest(io: Io, allocator: Allocator, cmdline: []const u8, egress_dialer: egress.Dialer) ?*upstream.Upstream {
+pub fn wireGuest(io: Io, allocator: Allocator, cmdline: []const u8, egress_dialer: egress.Dialer, invocations: ?*invocation_stats.Registry) ?*upstream.Upstream {
     const parsed = modeFromCmdline(cmdline) catch {
         std.log.err("guest upstream: invalid {s} value on the kernel command line; upstream off", .{cmdline_prefix});
         return null;
     };
     const mode = parsed orelse return null;
     guest_instance.init(allocator, io, egress_dialer, mode, .{});
+    guest_instance.invocations = invocations;
     guest_instance_upstream = guest_instance.interface();
+    guest_instance_upstream.blob_presence = &guest_blob_presence;
     guest_instance_set.store(true, .release);
     std.log.info("guest upstream enabled ({t}); waiting for ConfigureUpstream", .{mode});
     const reporter = std.Thread.spawn(.{}, reportThread, .{ io, &guest_instance.stats }) catch null;
@@ -389,7 +425,7 @@ pub fn appendGuestStats(allocator: Allocator, out: *std.ArrayListUnmanaged(u8)) 
     if (!guest_instance_set.load(.acquire)) return;
     var line: std.Io.Writer.Allocating = .init(allocator);
     defer line.deinit();
-    try guest_instance.stats.format(&line.writer);
+    try guest_instance.formatStats(&line.writer);
     try out.appendSlice(allocator, line.written());
     try out.append(allocator, '\n');
 }
@@ -524,6 +560,12 @@ test "GuestUpstream reads through a configured plaintext tunnel and clears backo
     try guest.stats.format(&line.writer);
     try testing.expect(std.mem.indexOf(u8, line.written(), " find_missing_blobs=1/0 ") != null);
     try testing.expect(std.mem.indexOf(u8, line.written(), " batch_update_blobs=0/0 ") != null);
+
+    // Three sequential calls share the one connection.
+    var full: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer full.deinit();
+    try guest.formatStats(&full.writer);
+    try testing.expect(std.mem.endsWith(u8, full.written(), " connections_dialed=1 connections_open=1"));
 
     // A re-sent ConfigureUpstream ends an offline backoff immediately.
     guest.availability.recordFailure(upstream.nowNs(io));

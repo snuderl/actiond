@@ -78,6 +78,11 @@ pub fn findMissingBlobsUnion(
             else => return response,
         };
         for (ask_slots.items, ask_missing) |slot, missing| missing_upstream[slot] = missing;
+        if (source.upstream.blob_presence) |presence| {
+            for (ask.items, ask_missing) |digest, missing| {
+                presence.record(io, source.instance_name, cas.Digest.fromReapi(digest) catch unreachable, missing);
+            }
+        }
     }
 
     var count: usize = 0;
@@ -619,6 +624,35 @@ test "findMissingBlobsUnion reports only blobs missing on both sides" {
     defer all_local.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 0), all_local.missing_blob_digests.len);
     try std.testing.expectEqual(@as(u32, 1), env.fake.callCount(.find_missing_blobs));
+}
+
+test "findMissingBlobsUnion remembers the upstream's answers for the Execute that follows" {
+    var env: UnionEnv = undefined;
+    env.init();
+    defer env.deinit();
+    const io = std.testing.io;
+    const presence = try std.testing.allocator.create(upstream.BlobPresence);
+    defer std.testing.allocator.destroy(presence);
+    presence.* = .{};
+    env.up.blob_presence = presence;
+
+    const local = try env.store.putBytes(io, "local");
+    const upstream_only = try env.putUpstream("upstream only");
+    const nowhere = cas.Digest.fromBytes("nowhere");
+    var hashes: [3][64]u8 = undefined;
+    var through = env.readThrough();
+    through.origin.instance_name = "main";
+    var response = try findMissingBlobsUnion(io, std.testing.allocator, env.store, &env.index, through, .{
+        .instance_name = "main",
+        .blob_digests = &.{ local.toReapi(&hashes[0]), upstream_only.toReapi(&hashes[1]), nowhere.toReapi(&hashes[2]) },
+    });
+    defer response.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(upstream.BlobPresence.Answer.present, presence.lookup(io, "main", upstream_only));
+    try std.testing.expectEqual(upstream.BlobPresence.Answer.missing, presence.lookup(io, "main", nowhere));
+    // Not asked upstream: nothing is known about it there.
+    try std.testing.expectEqual(upstream.BlobPresence.Answer.unknown, presence.lookup(io, "main", local));
+    try std.testing.expectEqual(upstream.BlobPresence.Answer.unknown, presence.lookup(io, "other", nowhere));
 }
 
 test "findMissingBlobsUnion falls back to local misses when the upstream fails or is offline" {

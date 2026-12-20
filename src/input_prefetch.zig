@@ -12,8 +12,13 @@
 //! Directories whose whole subtree is known to be local are memoised by
 //! digest in a `Memo`, so a repeated action, or one sharing subtrees with
 //! earlier ones, skips them: a fully memoised input root costs two presence
-//! checks. Nothing is evicted from the CAS today; a future eviction must call
-//! `Memo.invalidateAll` (and `blob_fetch.Fetcher.forget`).
+//! checks. CAS eviction calls `Memo.invalidateAll` before it removes blobs,
+//! and a walk that overlapped an invalidation does not memoise anything
+//! (`Memo.epoch`), so the memo never vouches for an evicted blob.
+//!
+//! Without an upstream (`origin` null) nothing is fetched: `ensureLocal`
+//! only reports which inputs are missing locally, so an Execute whose
+//! inputs were evicted gets MISSING violations and Bazel uploads them again.
 const std = @import("std");
 const blob_fetch = @import("blob_fetch.zig");
 const cas = @import("cas.zig");
@@ -27,6 +32,9 @@ pub const Memo = struct {
     max_entries: usize = default_max_entries,
     mutex: std.Io.Mutex = .init,
     complete: std.AutoHashMapUnmanaged(cas.Digest, void) = .empty,
+    /// Bumped by every invalidation; a walk memoises only if it did not
+    /// change while the walk checked presence.
+    epoch: u64 = 0,
 
     pub const default_max_entries: usize = 1 << 20;
 
@@ -58,6 +66,7 @@ pub const Memo = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.complete.clearRetainingCapacity();
+        self.epoch +%= 1;
     }
 
     /// Forgets one directory (not the directories that contain it).
@@ -65,12 +74,29 @@ pub const Memo = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         _ = self.complete.remove(directory);
+        self.epoch +%= 1;
+    }
+
+    /// The current epoch, to pass to `insertAllSince` after a walk.
+    pub fn currentEpoch(self: *Memo, io: std.Io) u64 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.epoch;
     }
 
     /// Best effort: a memo that cannot grow just stays smaller.
-    fn insertAll(self: *Memo, io: std.Io, directories: *const std.AutoHashMapUnmanaged(cas.Digest, void)) void {
+    pub fn insertAll(self: *Memo, io: std.Io, directories: *const std.AutoHashMapUnmanaged(cas.Digest, void)) void {
+        self.insertAllSince(io, directories, null);
+    }
+
+    /// `insertAll`, unless the memo was invalidated since `since` (an epoch
+    /// read before the presence checks that found `directories` complete).
+    pub fn insertAllSince(self: *Memo, io: std.Io, directories: *const std.AutoHashMapUnmanaged(cas.Digest, void), since: ?u64) void {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
+        if (since) |epoch| {
+            if (epoch != self.epoch) return;
+        }
         if (self.complete.count() + directories.count() > self.max_entries) self.complete.clearRetainingCapacity();
         var it = directories.keyIterator();
         while (it.next()) |directory| self.complete.put(self.allocator, directory.*, {}) catch return;
@@ -95,17 +121,19 @@ pub const Outcome = union(enum) {
 
 /// Makes the Action `action_digest`, its Command and its input tree local.
 /// Malformed actions are left for the executor to report. Returns
-/// `error.ExecutionCancelled` when `origin.cancellation` is set.
+/// `error.ExecutionCancelled` when `origin.cancellation` is set. With a
+/// null `origin` it only checks, reporting what is not local as missing.
 pub fn ensureLocal(
     io: std.Io,
     allocator: std.mem.Allocator,
     fetcher: *blob_fetch.Fetcher,
     memo: ?*Memo,
-    origin: blob_fetch.Origin,
+    origin: ?blob_fetch.Origin,
     action_digest: cas.Digest,
 ) !Outcome {
     var missing: Missing = .{};
     defer missing.deinit(allocator);
+    const epoch = if (memo) |value| value.currentEpoch(io) else 0;
 
     if (try fetcher.fetchOne(io, origin, action_digest) != .local) {
         try missing.add(allocator, action_digest);
@@ -133,19 +161,21 @@ pub fn ensureLocal(
         if (result != .local) try missing.add(allocator, digest);
     }
     if (!root_known and first_results[1] == .local) {
-        try walkTree(io, allocator, fetcher, memo, origin, input_root, &missing);
+        try walkTree(io, allocator, fetcher, memo, epoch, origin, input_root, &missing);
     }
     return missing.outcome(allocator);
 }
 
 /// Fetches the tree under `root` (already local) level by level and, when
-/// it is complete, memoises every directory visited.
+/// it is complete, memoises every directory visited (unless the memo was
+/// invalidated since `epoch`).
 fn walkTree(
     io: std.Io,
     allocator: std.mem.Allocator,
     fetcher: *blob_fetch.Fetcher,
     memo: ?*Memo,
-    origin: blob_fetch.Origin,
+    epoch: u64,
+    origin: ?blob_fetch.Origin,
     root: cas.Digest,
     missing: *Missing,
 ) !void {
@@ -167,7 +197,9 @@ fn walkTree(
     try level.append(allocator, root);
 
     while (level.items.len != 0) {
-        if (origin.cancelled()) return error.ExecutionCancelled;
+        if (origin) |source| {
+            if (source.cancelled()) return error.ExecutionCancelled;
+        }
         wanted.clearRetainingCapacity();
         wanted_set.clearRetainingCapacity();
         next.clearRetainingCapacity();
@@ -220,7 +252,7 @@ fn walkTree(
     }
 
     if (missing.list.items.len == missing_before) {
-        if (memo) |value| value.insertAll(io, &visited);
+        if (memo) |value| value.insertAllSince(io, &visited, epoch);
     }
 }
 
@@ -519,6 +551,52 @@ test "ensureLocal with the upstream offline reports what is not local" {
     defer outcome.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1), outcome.missing.len);
     try testing.expect(outcome.missing[0].eql(tree.root));
+}
+
+test "ensureLocal without an origin only checks, and reports an evicted input" {
+    var env: PrefetchEnv = undefined;
+    env.init();
+    defer env.deinit();
+    const io = testing.io;
+    const tree = try UpstreamAction.put(&env, "contents of c", true);
+    var first = try env.ensure(tree.action);
+    first.deinit(testing.allocator);
+    const calls = env.uploadCount();
+
+    var path_buffer: [cas.blob_path_len]u8 = undefined;
+    try env.tmp.dir.deleteFile(io, cas.blobSubPath(tree.files[1], &path_buffer));
+    env.index.remove(io, tree.files[1]);
+    env.memo.invalidateAll(io);
+    var outcome = try ensureLocal(io, testing.allocator, &env.fetcher, &env.memo, null, tree.action);
+    defer outcome.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), outcome.missing.len);
+    try testing.expect(outcome.missing[0].eql(tree.files[1]));
+    try testing.expectEqual(calls, env.uploadCount());
+    try testing.expect(!try env.store.has(io, tree.files[1]));
+    try testing.expectEqual(@as(usize, 0), env.memo.count(io));
+
+    // Once it is back, the check passes and memoises the tree.
+    _ = try env.store.putBytes(io, "contents of b");
+    var complete = try ensureLocal(io, testing.allocator, &env.fetcher, &env.memo, null, tree.action);
+    defer complete.deinit(testing.allocator);
+    try testing.expect(complete == .complete);
+    try testing.expect(env.memo.contains(io, tree.root));
+}
+
+test "a walk that overlapped an invalidation memoises nothing" {
+    var memo = Memo.init(testing.allocator);
+    defer memo.deinit();
+    const io = testing.io;
+    var directories: std.AutoHashMapUnmanaged(cas.Digest, void) = .empty;
+    defer directories.deinit(testing.allocator);
+    try directories.put(testing.allocator, cas.Digest.fromBytes("dir"), {});
+
+    const before = memo.currentEpoch(io);
+    memo.invalidateAll(io); // an eviction while the walk checked presence
+    memo.insertAllSince(io, &directories, before);
+    try testing.expectEqual(@as(usize, 0), memo.count(io));
+    memo.insertAllSince(io, &directories, memo.currentEpoch(io));
+    try testing.expectEqual(@as(usize, 1), memo.count(io));
 }
 
 test "ensureLocal stops when the request is cancelled" {

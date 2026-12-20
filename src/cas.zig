@@ -1,13 +1,20 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const build_options = @import("actiond_build_options");
+const cas_eviction = @import("cas_eviction.zig");
 const reapi = @import("reapi.zig");
 
 pub const Error = error{
     DigestMismatch,
     InvalidDigestHash,
     InvalidDigestSize,
+    /// The disk is full and eviction could not free anything: what is left
+    /// is pinned by in-flight actions, uploads or fetches (RESOURCE_EXHAUSTED).
+    CasFull,
 };
+
+/// How often one write asks the evictor for space before giving up.
+pub const max_no_space_retries = 8;
 
 const blob_prefix = "blobs/sha256/";
 pub const blob_prefix_len = blob_prefix.len;
@@ -129,6 +136,10 @@ pub const Digest = struct {
 pub const Store = struct {
     root: std.Io.Dir,
     layout_ready: bool = false,
+    /// Size and access tracking for eviction (null: untracked, never
+    /// evicted). Reads and presence checks record a use; publishing a blob
+    /// keeps the evictor off it until it is visible.
+    tracker: ?*cas_eviction.Tracker = null,
 
     pub fn init(root: std.Io.Dir) Store {
         return .{ .root = root };
@@ -157,8 +168,12 @@ pub const Store = struct {
         _ = try writer.finish(io, digest);
     }
 
+    /// Whether the blob exists. A present blob counts as used now (the
+    /// use is recorded before looking, so a concurrent eviction either sees
+    /// it or has already removed the file).
     pub fn has(self: Store, io: std.Io, digest: Digest) !bool {
         if (digest.isEmpty()) return true;
+        if (self.tracker) |tracker| tracker.touch(io, .blob, digest);
 
         var path_buffer: [blob_path_len]u8 = undefined;
         const path = blobSubPath(digest, &path_buffer);
@@ -214,6 +229,7 @@ pub const Store = struct {
     }
 
     pub fn openBlob(self: Store, io: std.Io, digest: Digest) !std.Io.File {
+        if (self.tracker) |tracker| tracker.touch(io, .blob, digest);
         var path_buffer: [blob_path_len]u8 = undefined;
         const path = blobSubPath(digest, &path_buffer);
         var file = (if (comptime builtin.os.tag == .linux)
@@ -343,6 +359,46 @@ pub const Store = struct {
         if (digest.size_bytes != stat.size) return error.FailedPrecondition;
         try validateOpenFileSize(io, src.*, stat.size);
 
+        // From here until the blob is visible (or found to exist already)
+        // the evictor must not remove a file of this name.
+        if (self.tracker) |tracker| try tracker.beginPublish(io, .blob, digest);
+        var published = false;
+        defer if (self.tracker) |tracker| tracker.endPublish(io, .blob, digest, digest.size_bytes, published);
+        var attempts: usize = 0;
+        while (true) : (attempts += 1) {
+            self.promoteVerified(io, src_dir, src_path, src, stat, digest, original_mode) catch |err| switch (err) {
+                error.NoSpaceLeft => {
+                    try self.noSpace(io, attempts);
+                    continue;
+                },
+                else => |e| return e,
+            };
+            published = true;
+            return digest;
+        }
+    }
+
+    /// After a write failed with ENOSPC (`attempts` earlier retries): returns
+    /// when the evictor freed space and the write should be retried,
+    /// `error.CasFull` otherwise (`error.NoSpaceLeft` without eviction).
+    pub fn noSpace(self: Store, io: std.Io, attempts: usize) error{ CasFull, NoSpaceLeft }!void {
+        const tracker = self.tracker orelse return error.NoSpaceLeft;
+        if (attempts < max_no_space_retries and tracker.reclaimForWrite(io)) return;
+        _ = tracker.stats.write_exhausted.fetchAdd(1, .monotonic);
+        cas_eviction.logLine(io, "a CAS write failed: the disk is full and everything left is pinned by in-flight actions, uploads or fetches", .{});
+        return error.CasFull;
+    }
+
+    fn promoteVerified(
+        self: Store,
+        io: std.Io,
+        src_dir: std.Io.Dir,
+        src_path: []const u8,
+        src: *std.Io.File,
+        stat: std.Io.Dir.Stat,
+        digest: Digest,
+        original_mode: std.posix.mode_t,
+    ) !void {
         var final_path_buffer: [blob_path_len]u8 = undefined;
         const final_path = blobSubPath(digest, &final_path_buffer);
 
@@ -351,7 +407,7 @@ pub const Store = struct {
             addElapsedNs(&put_file_promote_preexisting_check_ns, preexisting_start, io);
             putFileStatsAdd(&put_file_promote_preexisting_hits, 1);
             putFileStatsAdd(&put_file_promote_existing, 1);
-            return digest;
+            return;
         } else |err| switch (err) {
             error.FileNotFound, error.InvalidDigestSize => addElapsedNs(&put_file_promote_preexisting_check_ns, preexisting_start, io),
             else => return err,
@@ -387,7 +443,7 @@ pub const Store = struct {
                         // The source has been hashed and verified above. Replace the
                         // invalid cache entry atomically, without exposing a gap.
                         try src_dir.rename(src_path, self.root, final_path, io);
-                        return digest;
+                        return;
                     },
                     else => {
                         setFdMode(src.handle, original_mode) catch {};
@@ -396,7 +452,7 @@ pub const Store = struct {
                 };
                 setFdMode(src.handle, original_mode) catch {};
                 putFileStatsAdd(&put_file_promote_existing, 1);
-                return digest;
+                return;
             },
             error.CrossDevice => {
                 putFileStatsAdd(&put_file_promote_rename_ns, elapsedNsSince(rename_start, io));
@@ -419,7 +475,6 @@ pub const Store = struct {
         addElapsedNs(&put_file_promote_rename_ns, rename_start, io);
         putFileStatsAdd(&put_file_promote_success, 1);
         putFileStatsAdd(&put_file_promote_bytes, digest.size_bytes);
-        return digest;
     }
 
     pub fn beginBlobWriter(self: Store, io: std.Io) !BlobWriter {
@@ -502,8 +557,13 @@ pub fn appendPutFileStats(allocator: std.mem.Allocator, out: *std.ArrayListUnman
     try out.appendSlice(allocator, text);
 }
 
+/// Writes one blob. Every step that allocates disk space (creating the
+/// temporary file, writing, linking it into place) asks the evictor for
+/// space on ENOSPC and retries; when nothing can be freed it fails with
+/// `error.CasFull`.
 pub const BlobWriter = struct {
     store: Store,
+    io: std.Io,
     file: std.Io.File,
     temp_kind: TempKind,
     temp_path_buffer: [temp_path_prefix.len + 20]u8,
@@ -520,11 +580,24 @@ pub const BlobWriter = struct {
 
     fn begin(io: std.Io, store: Store) !BlobWriter {
         try store.ensureLayoutIfNeeded(io);
+        var attempts: usize = 0;
+        while (true) : (attempts += 1) {
+            return beginOnce(io, store) catch |err| switch (err) {
+                error.NoSpaceLeft => {
+                    try store.noSpace(io, attempts);
+                    continue;
+                },
+                else => |e| return e,
+            };
+        }
+    }
 
+    fn beginOnce(io: std.Io, store: Store) !BlobWriter {
         if (comptime builtin.os.tag == .linux) {
             if (try beginAnonymousLinux(store)) |file| {
                 return .{
                     .store = store,
+                    .io = io,
                     .file = file,
                     .temp_kind = .anonymous_linux,
                     .temp_path_buffer = undefined,
@@ -549,6 +622,7 @@ pub const BlobWriter = struct {
 
             return .{
                 .store = store,
+                .io = io,
                 .file = file,
                 .temp_kind = .named,
                 .temp_path_buffer = temp_path_buffer,
@@ -572,7 +646,18 @@ pub const BlobWriter = struct {
     pub fn writeAll(self: *BlobWriter, bytes: []const u8) !void {
         self.hasher.update(bytes);
         self.size_bytes += bytes.len;
-        try writeFdAll(self.file.handle, bytes);
+        var written: usize = 0;
+        var attempts: usize = 0;
+        while (written < bytes.len) {
+            written += writeFdSome(self.file.handle, bytes[written..], self.store.tracker) catch |err| switch (err) {
+                error.NoSpaceLeft => {
+                    try self.store.noSpace(self.io, attempts);
+                    attempts += 1;
+                    continue;
+                },
+                else => |e| return e,
+            };
+        }
     }
 
     pub fn finish(self: *BlobWriter, io: std.Io, expected: ?Digest) !Digest {
@@ -586,13 +671,37 @@ pub const BlobWriter = struct {
             if (!digest.eql(value)) return error.DigestMismatch;
         }
 
+        // Until the blob is linked into place (or found to exist already)
+        // the evictor must not remove a file of this name.
+        if (self.store.tracker) |tracker| try tracker.beginPublish(io, .blob, digest);
+        var published = false;
+        defer if (self.store.tracker) |tracker| tracker.endPublish(io, .blob, digest, digest.size_bytes, published);
+        var attempts: usize = 0;
+        while (true) : (attempts += 1) {
+            self.publish(io, digest) catch |err| switch (err) {
+                error.NoSpaceLeft => {
+                    try self.store.noSpace(io, attempts);
+                    continue;
+                },
+                else => |e| return e,
+            };
+            break;
+        }
+        published = true;
+        self.finished = true;
+        return digest;
+    }
+
+    fn publish(self: *BlobWriter, io: std.Io, digest: Digest) !void {
         var final_path_buffer: [blob_path_len]u8 = undefined;
         const final_path = blobSubPath(digest, &final_path_buffer);
         try self.store.root.createDirPath(io, digestParentPath(final_path));
         switch (self.temp_kind) {
             .named => {
-                self.file.close(io);
-                self.closed = true;
+                if (!self.closed) {
+                    self.file.close(io);
+                    self.closed = true;
+                }
                 self.store.root.renamePreserve(self.tempPath(), self.store.root, final_path, io) catch |err| switch (err) {
                     error.PathAlreadyExists, error.IsDir, error.NotDir => {
                         self.store.validateExistingBlob(io, digest) catch |existing_err| switch (existing_err) {
@@ -632,8 +741,6 @@ pub const BlobWriter = struct {
                 self.closed = true;
             },
         }
-        self.finished = true;
-        return digest;
     }
 
     fn tempPath(self: *const BlobWriter) []const u8 {
@@ -912,16 +1019,26 @@ fn sleepStaleRetry() void {
     while (std.os.linux.errno(std.os.linux.nanosleep(&request, &request)) == .INTR) {}
 }
 
-fn writeFdAll(fd: std.Io.File.Handle, bytes: []const u8) !void {
-    var offset: usize = 0;
+/// One write(2), retried on EINTR and ESTALE; ENOSPC and EDQUOT are
+/// `error.NoSpaceLeft`. In tests `tracker.test_write_failures` injects
+/// ENOSPC.
+fn writeFdSome(fd: std.Io.File.Handle, bytes: []const u8, tracker: ?*cas_eviction.Tracker) !usize {
+    if (builtin.is_test) {
+        if (tracker) |value| {
+            var remaining = value.test_write_failures.load(.monotonic);
+            while (remaining != 0) {
+                remaining = value.test_write_failures.cmpxchgWeak(remaining, remaining - 1, .monotonic, .monotonic) orelse return error.NoSpaceLeft;
+            }
+        }
+    }
     var stale_attempts: usize = 0;
-    while (offset < bytes.len) {
-        const rc = std.posix.system.write(fd, bytes[offset..].ptr, bytes.len - offset);
+    while (true) {
+        const rc = std.posix.system.write(fd, bytes.ptr, bytes.len);
         switch (std.posix.errno(rc)) {
             .SUCCESS => {
                 const n: usize = @intCast(rc);
                 if (n == 0) return error.WriteFailed;
-                offset += n;
+                return n;
             },
             .INTR => continue,
             .STALE => {
@@ -930,6 +1047,7 @@ fn writeFdAll(fd: std.Io.File.Handle, bytes: []const u8) !void {
                 sleepStaleRetry();
                 continue;
             },
+            .NOSPC, .DQUOT => return error.NoSpaceLeft,
             else => return error.WriteFailed,
         }
     }
@@ -1430,6 +1548,7 @@ fn expectCorruptBlobRepair(named: bool, same_size: bool) !void {
 
     var writer = if (named) BlobWriter{
         .store = store,
+        .io = std.testing.io,
         .file = try tmp.dir.createFile(std.testing.io, temp_path_prefix ++ "test-repair", .{}),
         .temp_kind = .named,
         .temp_path_buffer = undefined,

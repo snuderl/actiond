@@ -7,6 +7,7 @@ const cas = @import("cas.zig");
 const grpc_call = @import("grpc_call.zig");
 const http2_frame = @import("http2_frame.zig");
 const http2_hpack = @import("http2_hpack.zig");
+const invocation_stats = @import("invocation_stats.zig");
 const grpc_record = @import("grpc_record.zig");
 const protobuf = @import("protobuf_wire.zig");
 const reapi = @import("reapi.zig");
@@ -92,6 +93,8 @@ pub const Dispatcher = struct {
                     server.store,
                     server.cas_presence_index,
                 ),
+                .invocations = server.invocations,
+                .ctx = call.ctx,
             };
             return .{
                 .ctx = stream,
@@ -107,6 +110,11 @@ pub const Dispatcher = struct {
 
 const ByteStreamWriteClientStream = struct {
     stream: bytestream_service.WriteGrpcStream,
+    /// Counts the upload for the invocation in `ctx` (owned by the HTTP/2
+    /// stream, which outlives this).
+    invocations: ?*invocation_stats.Registry = null,
+    ctx: *const RequestContext,
+    received: u64 = 0,
 
     fn append(
         ctx: *anyopaque,
@@ -116,6 +124,7 @@ const ByteStreamWriteClientStream = struct {
     ) !void {
         const self: *ByteStreamWriteClientStream = @ptrCast(@alignCast(ctx));
         try self.stream.append(io, allocator, bytes);
+        self.received += bytes.len;
     }
 
     fn finish(
@@ -125,6 +134,7 @@ const ByteStreamWriteClientStream = struct {
     ) ![]u8 {
         const self: *ByteStreamWriteClientStream = @ptrCast(@alignCast(ctx));
         const response = try self.stream.finish(io, allocator);
+        if (self.invocations) |registry| registry.addFor(io, self.ctx, .bytes_uploaded, self.received);
         return try encodeGrpcRequest(allocator, response);
     }
 
@@ -1506,7 +1516,7 @@ const ErrorTrailers = struct {
             const status = grpcStatusForError(err);
             if (shouldLogGrpcError(err, status)) std.log.err("gRPC {s} failed: {s}", .{ method, @errorName(err) });
             self.fields[0] = .{ .name = "grpc-status", .value = status };
-            self.fields[1] = .{ .name = "grpc-message", .value = @errorName(err) };
+            self.fields[1] = .{ .name = "grpc-message", .value = grpcMessageForError(err) };
             self.len = 2;
             return;
         };
@@ -1629,6 +1639,17 @@ fn shouldLogGrpcError(err: anyerror, status: []const u8) bool {
     };
 }
 
+/// The grpc-message for a handler error: the error name, or a sentence for
+/// errors a user has to act on (printable ASCII without '%', so it needs no
+/// percent-encoding).
+fn grpcMessageForError(err: anyerror) []const u8 {
+    return switch (err) {
+        error.CasFull => "CasFull: the actiond CAS disk is full and everything left on it is pinned by in-flight actions, uploads or fetches; retry later or raise --cas-image-size-mib",
+        error.NoSpaceLeft => "NoSpaceLeft: the actiond CAS disk is full",
+        else => @errorName(err),
+    };
+}
+
 fn grpcStatusForError(err: anyerror) []const u8 {
     return switch (err) {
         error.EmptyExecPath,
@@ -1656,6 +1677,8 @@ fn grpcStatusForError(err: anyerror) []const u8 {
         error.FileNotFound => "5",
         error.AlreadyExists => "6",
         error.ActionResultTooLarge,
+        error.CasFull,
+        error.NoSpaceLeft,
         error.FileTooBig,
         error.OutputAggregateTooLarge,
         error.OutputDirectoryTooLarge,
@@ -1737,6 +1760,15 @@ test "gRPC status maps bounded action outputs to RESOURCE_EXHAUSTED" {
     }
 }
 
+test "a full CAS disk is RESOURCE_EXHAUSTED with a message that says what to do" {
+    try std.testing.expectEqualStrings("8", grpcStatusForError(error.CasFull));
+    try std.testing.expectEqualStrings("8", grpcStatusForError(error.NoSpaceLeft));
+    const message = grpcMessageForError(error.CasFull);
+    try std.testing.expect(std.mem.indexOf(u8, message, "pinned by in-flight actions") != null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, message, '%') == null);
+    try std.testing.expectEqualStrings("FileNotFound", grpcMessageForError(error.FileNotFound));
+}
+
 fn sleepMilliseconds(io: std.Io, milliseconds: u32) !void {
     try io.sleep(.fromMilliseconds(milliseconds), .awake);
 }
@@ -1812,6 +1844,7 @@ fn methodKind(method: []const u8) ?MethodKind {
     if (std.mem.eql(u8, method, reapi_dispatch.cas_batch_read_blobs)) return .unary;
     if (std.mem.eql(u8, method, reapi_dispatch.ac_get_action_result)) return .unary;
     if (std.mem.eql(u8, method, reapi_dispatch.ac_update_action_result)) return .unary;
+    if (std.mem.eql(u8, method, invocation_stats.admin_stats_method)) return .unary;
 
     return null;
 }

@@ -5,6 +5,7 @@ const action_executor = @import("action_executor.zig");
 const action_runner = @import("action_runner.zig");
 const blob_fetch = @import("blob_fetch.zig");
 const cas = @import("cas.zig");
+const cas_eviction = @import("cas_eviction.zig");
 const grpc_call = @import("grpc_call.zig");
 const input_prefetch = @import("input_prefetch.zig");
 const protobuf = @import("protobuf_wire.zig");
@@ -70,6 +71,11 @@ pub fn executeOperation(
 ) !CompletedOperation {
     var options = executor.options;
     if (cancellation) |token| options.cancellation = token;
+    // Keeps the Action, its Command and input tree from being evicted until
+    // the run is over: before any presence check, so a check that passes
+    // stays true (cas_eviction's pin-then-check protocol).
+    var pin = try pinAction(io, executor.blob_store.tracker, request);
+    defer pin.release(io);
     if (executor.upstream) |up| {
         const origin: blob_fetch.Origin = .{
             .upstream = up,
@@ -79,7 +85,41 @@ pub fn executeOperation(
         };
         return executeWithUpstream(io, allocator, executor, origin, request, options);
     }
+    if (executor.blob_fetcher) |fetcher| {
+        // Inputs Bazel saw as present may have been evicted since: report
+        // them MISSING so it uploads them again, instead of failing the run.
+        if (try cachedOperation(io, allocator, executor.result_store, request)) |operation| return operation;
+        if (try prefetchInputs(io, allocator, fetcher, executor.input_memo, null, request)) |operation| return operation;
+        var local_request = request;
+        local_request.skip_cache_lookup = true;
+        return execute(io, allocator, executor.blob_store, executor.result_store, executor.work_root, local_request, options);
+    }
     return execute(io, allocator, executor.blob_store, executor.result_store, executor.work_root, request, options);
+}
+
+/// An eviction pin on `request`'s action, or `Pin.none` without a tracker
+/// or a well-formed action digest (Execute reports the latter).
+pub fn pinAction(io: std.Io, tracker: ?*cas_eviction.Tracker, request: reapi.ExecuteRequest) !cas_eviction.Pin {
+    const value = request.action_digest orelse return .none;
+    const action_digest = cas.Digest.fromReapi(value) catch return .none;
+    return cas_eviction.acquire(tracker, io, .action, action_digest);
+}
+
+/// The cached operation for `request` from the local ActionCache, or null
+/// when the action has to run.
+fn cachedOperation(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    result_store: ?action_cache.Store,
+    request: reapi.ExecuteRequest,
+) !?CompletedOperation {
+    if (request.skip_cache_lookup) return null;
+    const action_digest = try cas.Digest.fromReapi(request.action_digest orelse return error.MissingActionDigest);
+    var entry = (try lookupActionResult(io, allocator, result_store, action_digest)) orelse return null;
+    defer entry.deinit(allocator);
+    if (entry.result.exit_code != 0) return null;
+    _ = stat_cache_hits.fetchAdd(1, .monotonic);
+    return try completedOperation(allocator, action_digest, entry.result, true);
 }
 
 /// Execute with the upstream cache in front of the local executor (hybrid
@@ -107,16 +147,17 @@ fn executeWithUpstream(
 }
 
 /// Pulls the action's inputs from the upstream into the local CAS (hybrid
-/// task 2.5). Returns the operation to send instead of running the action
-/// when inputs are missing on both sides (FAILED_PRECONDITION with MISSING
-/// violations, so Bazel uploads them and retries) or the request was
-/// cancelled; null when everything is local.
+/// task 2.5); without an `origin` only checks they are local. Returns the
+/// operation to send instead of running the action when inputs are missing
+/// on both sides (FAILED_PRECONDITION with MISSING violations, so Bazel
+/// uploads them and retries) or the request was cancelled; null when
+/// everything is local.
 fn prefetchInputs(
     io: std.Io,
     allocator: std.mem.Allocator,
     fetcher: *blob_fetch.Fetcher,
     memo: ?*input_prefetch.Memo,
-    origin: blob_fetch.Origin,
+    origin: ?blob_fetch.Origin,
     request: reapi.ExecuteRequest,
 ) !?CompletedOperation {
     const action_digest = try cas.Digest.fromReapi(request.action_digest orelse return error.MissingActionDigest);
@@ -182,7 +223,9 @@ fn cachedOperationWithUpstream(
 }
 
 /// The ActionCache entry for `action_digest`, or null when there is no store
-/// or no entry. Does not filter by exit code. The caller frees the entry.
+/// or no servable entry (`action_cache.Store.lookup`: one whose blobs were
+/// evicted is a miss). Does not filter by exit code. The caller frees the
+/// entry.
 pub fn lookupActionResult(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -190,10 +233,7 @@ pub fn lookupActionResult(
     action_digest: cas.Digest,
 ) !?action_cache.Entry {
     const store = result_store orelse return null;
-    return store.get(io, allocator, action_digest) catch |err| switch (err) {
-        error.FileNotFound => null,
-        else => err,
-    };
+    return store.lookup(io, allocator, action_digest, null);
 }
 
 pub fn execute(
@@ -812,4 +852,56 @@ test "Execute with an upstream fails with FAILED_PRECONDITION and MISSING detail
     defer cancelled_operation.deinit(allocator);
     var cancelled_reader = protobuf.Reader.init(cancelled_operation.response_value);
     try std.testing.expectEqual(reapi.StatusCode.cancelled, (try reapi.ExecuteResponse.decode(&cancelled_reader)).status.?.code);
+}
+
+test "Execute without an upstream reports evicted inputs as MISSING and releases its pin" {
+    var env: UpstreamExecuteEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const ctx = grpc_call.RequestContext{};
+    var tracker = cas_eviction.Tracker.init(allocator);
+    defer tracker.deinit();
+    var executor = env.executor();
+    executor.upstream = null;
+    executor.blob_store.tracker = &tracker;
+    var fetcher = blob_fetch.Fetcher.init(allocator, executor.blob_store, null, .{});
+    defer fetcher.deinit(io);
+    executor.blob_fetcher = &fetcher;
+
+    // The Action and Command are local, the input root was evicted.
+    var hashes: [2][64]u8 = undefined;
+    const command_bytes = try reapi.encodeAlloc(allocator, reapi.Command{ .arguments = &.{"/bin/true"} });
+    defer allocator.free(command_bytes);
+    const command = try executor.blob_store.putBytes(io, command_bytes);
+    const missing_root = cas.Digest.fromBytes("evicted input root");
+    const action_bytes = try reapi.encodeAlloc(allocator, reapi.Action{
+        .command_digest = command.toReapi(&hashes[0]),
+        .input_root_digest = missing_root.toReapi(&hashes[1]),
+    });
+    defer allocator.free(action_bytes);
+    const action = try executor.blob_store.putBytes(io, action_bytes);
+    var action_hash: [64]u8 = undefined;
+
+    const runs_before = stat_runs.load(.monotonic);
+    var operation = try executeOperation(io, allocator, executor, &ctx, .{ .action_digest = action.toReapi(&action_hash) }, null);
+    defer operation.deinit(allocator);
+    var reader = protobuf.Reader.init(operation.response_value);
+    const response = try reapi.ExecuteResponse.decode(&reader);
+    try std.testing.expectEqual(reapi.StatusCode.failed_precondition, response.status.?.code);
+    var root_hash: [64]u8 = undefined;
+    const subject = try std.fmt.allocPrint(allocator, "blobs/{s}/{d}", .{ missing_root.formatHex(&root_hash), missing_root.size_bytes });
+    defer allocator.free(subject);
+    try std.testing.expect(std.mem.indexOf(u8, operation.response_value, subject) != null);
+    try std.testing.expect(std.mem.indexOf(u8, operation.response_value, reapi.PreconditionFailure.missing) != null);
+    try std.testing.expectEqual(runs_before, stat_runs.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), tracker.pins.heldCount());
+
+    // A local cache hit is still served before the input check.
+    try executor.result_store.?.put(io, allocator, action, .{ .exit_code = 0 });
+    var hit = try executeOperation(io, allocator, executor, &ctx, .{ .action_digest = action.toReapi(&action_hash) }, null);
+    defer hit.deinit(allocator);
+    var hit_reader = protobuf.Reader.init(hit.response_value);
+    try std.testing.expect((try reapi.ExecuteResponse.decode(&hit_reader)).cached_result);
 }

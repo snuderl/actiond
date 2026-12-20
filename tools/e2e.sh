@@ -33,6 +33,7 @@ Environment:
   ACTIOND_E2E_UPSTREAM_ECHO=1   (0 skips the upstream tunnel echo check)
   ACTIOND_E2E_UPSTREAM_CACHE=1  (0 skips the upstream cache read-through scenarios)
   ACTIOND_E2E_HYBRID=1          (0 skips the hybrid execution scenarios)
+  ACTIOND_E2E_EVICTION=1        (0 skips the CAS eviction scenarios)
   ACTIOND_E2E_UPSTREAM_PORT=<ACTIOND_E2E_PORT + 1>
 EOF
 }
@@ -970,11 +971,13 @@ run_hybrid_e2e() {
 
   # 8. Restart the primary mid-build (SIGTERM: the host flushes the guest CAS
   # first). Bazel retries and the build finishes; an identical build after
-  # `bazel clean` is all ActionCache hits.
+  # `bazel clean` is all ActionCache hits. The retry flags are the ones the
+  # README recommends for riding through `service restart`.
   id="$(new_invocation_id)"
   log="${hybrid_root}/8-restart.log"
   (cd "${ws}" && bazel clean) >/dev/null 2>&1
   (hybrid_bazel "${ws}" "" "${log}" "${id}" build "${heavy_b[@]}" --remote_retries=10 --remote_retry_max_delay=2s \
+    --experimental_remote_cache_eviction_retries=5 \
     --define=hybrid_salt="${hybrid_salt}-8") & pid_a=$!
   wait_for_log "${log}" 'actions running' 60
   local old_log="${e2e_log}"
@@ -1000,6 +1003,270 @@ run_hybrid_e2e() {
   run_hybrid_remote_first_e2e
 
   cleanup_hybrid_e2e 0
+  trap - EXIT
+}
+
+# --- CAS eviction scenarios -----------------------------------------------
+# A VM with a tiny CAS cap (--cas-max-size) and a short minimum age builds
+# test/hybrid's evict_* targets (40 x 1 MiB producers, 40 x 256 KiB
+# consumers) several times over the cap. Checks read Bazel's output and the
+# guest's cas_eviction_* counters from its --actiondfs-stats-path snapshots.
+
+eviction_root=""
+eviction_clients=()
+eviction_cap_mib=24
+eviction_min_age_s=10
+
+# Prints a stats snapshot the host wrote after this call started.
+eviction_stats() {
+  local file="${eviction_root}/primary.stats"
+  local marker="${eviction_root}/stats.marker"
+  local start
+  touch "${marker}"
+  start="$(date +%s)"
+  until [[ "${file}" -nt "${marker}" ]]; do
+    if (( "$(date +%s)" - start >= 15 )); then
+      echo "no fresh stats snapshot in ${file}" >&2
+      return 1
+    fi
+    sleep 0.2
+  done
+  cat "${file}"
+}
+
+# Waits up to 60 s for the evictor to bring the CAS under its cap again
+# (everything is past the minimum age by then); prints the last snapshot.
+eviction_settled_stats() {
+  local start snapshot
+  start="$(date +%s)"
+  while true; do
+    snapshot="$(eviction_stats)"
+    if (( $(stat_value "${snapshot}" cas_eviction_bytes_used) <= $(stat_value "${snapshot}" cas_eviction_bytes_cap) )) ||
+      (( "$(date +%s)" - start >= 60 )); then
+      echo "${snapshot}"
+      return 0
+    fi
+    sleep 2
+  done
+}
+
+# evict_bazel <endpoint> <workspace> <output base|""> <log> args...
+evict_bazel() {
+  local target_endpoint="$1" workspace="$2" output_base="$3" log="$4"
+  shift 4
+  local -a startup=()
+  if [[ -n "${output_base}" ]]; then
+    startup+=(--output_base="${output_base}")
+  fi
+  cd "${workspace}" && exec bazel ${startup[@]+"${startup[@]}"} build \
+    --bes_backend= \
+    --remote_executor="grpc://${target_endpoint}" \
+    --remote_cache="grpc://${target_endpoint}" \
+    --remote_local_fallback=false \
+    --remote_upload_local_results=false \
+    --remote_download_outputs=toplevel \
+    --disk_cache= \
+    --spawn_strategy=remote \
+    --jobs=8 \
+    "$@" >"${log}" 2>&1
+}
+
+eviction_fail() {
+  echo "eviction e2e $1" >&2
+  if [[ -n "${2:-}" && -f "$2" ]]; then
+    tail -40 "$2" >&2
+  fi
+  return 1
+}
+
+start_eviction_primary() {
+  local log="${eviction_root}/primary-vm.$(date +%s).log"
+  local -a args=(
+    --listen="${endpoint}"
+    --root="${eviction_root}/primary"
+    --cas-image-size-mib=4096
+    --memory-mib="${ACTIOND_VM_MEMORY_MIB:-1024}"
+    --cpus=2
+    --default-libc=glibc2.35
+    --cas-max-size="${eviction_cap_mib}M"
+    --cas-min-age-s="${eviction_min_age_s}"
+    --actiondfs-stats-path="${eviction_root}/primary.stats"
+    --scheduler=on
+  )
+  "${hybrid_server}" serve-vm "${args[@]}" "$@" >"${log}" 2>&1 &
+  e2e_server_pid="$!"
+  e2e_log="${log}"
+  e2e_log_label="eviction primary VM log"
+  wait_for_port "${e2e_host}" "${e2e_port}" 180
+  wait_for_log "${log}" 'kernel_args=.*actiond.cas_max=' 30 ||
+    eviction_fail "the primary did not pass the eviction options to the guest" "${log}"
+}
+
+cleanup_eviction_e2e() {
+  local status="$1"
+  local client
+  for client in ${eviction_clients[@]+"${eviction_clients[@]}"}; do
+    (cd "${eviction_root}/ws-${client}" && bazel --output_base="${eviction_root}/output-base-${client}" clean --expunge) \
+      >/dev/null 2>&1 || true
+  done
+  eviction_clients=()
+  cleanup_e2e_server "${status}"
+}
+
+run_eviction_e2e() {
+  hybrid_server="$1"
+  local upstream_port="${ACTIOND_E2E_UPSTREAM_PORT:-$((e2e_port + 1))}"
+  local upstream_endpoint="${e2e_host}:${upstream_port}"
+  eviction_root="$(mktemp -d "${TMPDIR:-/tmp}/actiond-eviction-e2e.XXXXXX")"
+  e2e_root="${eviction_root}"
+  trap 'cleanup_eviction_e2e $?' EXIT
+  local ws="${test_workspace}"
+  local run="evict$(date +%s)"
+  local cap_bytes=$(( eviction_cap_mib * 1024 * 1024 ))
+  local -a uses=() gens=()
+  local i log before after rc
+  for i in $(seq 1 40); do
+    uses+=("//hybrid:evict_use_${i}")
+    gens+=("//hybrid:evict_gen_${i}")
+  done
+
+  echo "eviction e2e: primary on ${endpoint} with --cas-max-size=${eviction_cap_mib}M --cas-min-age-s=${eviction_min_age_s}"
+  start_eviction_primary
+  (cd "${ws}" && bazel clean) >/dev/null 2>&1
+
+  # E1. Three rounds of ~50 MiB each (fresh salts) against a 24 MiB cap.
+  local round sums="${eviction_root}/round-1.sums"
+  for round in 1 2 3; do
+    log="${eviction_root}/e1-round-${round}.log"
+    (evict_bazel "${endpoint}" "${ws}" "" "${log}" "${uses[@]}" \
+      --define=evict_gen_salt="${run}-r${round}" --define=evict_use_salt="${run}-r${round}") ||
+      eviction_fail "(E1) round ${round} failed" "${log}"
+    if (( round == 1 )); then
+      (cd "${ws}/bazel-bin/hybrid" && shasum evict_use_*.txt) >"${sums}"
+    fi
+    echo "eviction e2e (E1): round ${round}: $(process_count "${log}" remote) executed"
+    sleep $(( eviction_min_age_s + 2 ))
+  done
+  after="$(eviction_settled_stats)"
+  echo "eviction e2e (E1): used $(stat_value "${after}" cas_eviction_bytes_used) of $(stat_value "${after}" cas_eviction_bytes_cap) bytes; $(stat_value "${after}" cas_eviction_batches) batches evicted $(stat_value "${after}" cas_eviction_evicted_blobs) blobs ($(stat_value "${after}" cas_eviction_evicted_bytes) bytes) and $(stat_value "${after}" cas_eviction_evicted_action_results) action results; last batch $(stat_value "${after}" cas_eviction_last_batch_ms) ms; pins held $(stat_value "${after}" cas_eviction_pins_held)"
+  if (( $(stat_value "${after}" cas_eviction_bytes_cap) != cap_bytes )); then
+    eviction_fail "(E1) the guest did not apply the ${eviction_cap_mib} MiB cap" "${e2e_log}"
+  fi
+  if (( $(stat_value "${after}" cas_eviction_evicted_bytes) < 2 * cap_bytes || $(stat_value "${after}" cas_eviction_batches) < 1 )) ||
+    (( $(stat_value "${after}" cas_eviction_bytes_used) > cap_bytes )) ||
+    (( $(stat_value "${after}" cas_eviction_write_exhausted) != 0 || $(stat_value "${after}" cas_eviction_pins_held) != 0 )); then
+    eviction_fail "(E1) expected the CAS to stay under its cap by evicting, with no pins left" "${e2e_log}"
+  fi
+  if ! grep -q 'cas eviction: .*batch freed' "${e2e_log}"; then
+    eviction_fail "(E1) no eviction batch was logged" "${e2e_log}"
+  fi
+  if grep -q 'cas eviction: /proc/.*_reclaim' "${e2e_log}"; then
+    eviction_fail "(E1) actiondfs could not release the dentries of evicted blobs" "${e2e_log}"
+  fi
+
+  # E2. Round 1 again after `bazel clean`, with Bazel's eviction retries off:
+  # what was evicted re-runs, nothing is served with missing outputs, and the
+  # outputs are the same as the first time.
+  before="${after}"
+  log="${eviction_root}/e2-rebuild.log"
+  (cd "${ws}" && bazel clean) >/dev/null 2>&1
+  (evict_bazel "${endpoint}" "${ws}" "" "${log}" "${uses[@]}" --experimental_remote_cache_eviction_retries=0 \
+    --define=evict_gen_salt="${run}-r1" --define=evict_use_salt="${run}-r1") ||
+    eviction_fail "(E2) the rebuild after eviction failed" "${log}"
+  after="$(eviction_stats)"
+  local dropped=$(( $(stat_value "${after}" cas_eviction_action_results_dropped_missing) - $(stat_value "${before}" cas_eviction_action_results_dropped_missing) ))
+  echo "eviction e2e (E2): rebuild: $(process_count "${log}" remote) executed, $(process_count "${log}" "remote cache hit") cache hits, ${dropped} action results dropped for missing blobs"
+  if (( $(process_count "${log}" remote) < 1 )); then
+    eviction_fail "(E2) expected evicted actions to run again" "${log}"
+  fi
+  if ! (cd "${ws}/bazel-bin/hybrid" && shasum -c --quiet "${sums}"); then
+    eviction_fail "(E2) the rebuilt outputs differ from the first build's" "${log}"
+  fi
+
+  # E3. Two Bazel servers build different salts at once under the cap.
+  local client
+  for client in a b; do
+    mkdir -p "${eviction_root}/ws-${client}"
+    rsync -a --exclude 'bazel-*' "${test_workspace}/" "${eviction_root}/ws-${client}/"
+    eviction_clients+=("${client}")
+  done
+  local pid_a pid_b rc_a rc_b
+  before="$(eviction_stats)"
+  (evict_bazel "${endpoint}" "${eviction_root}/ws-a" "${eviction_root}/output-base-a" "${eviction_root}/e3-a.log" "${uses[@]}" \
+    --define=evict_gen_salt="${run}-ca" --define=evict_use_salt="${run}-ca") & pid_a=$!
+  (evict_bazel "${endpoint}" "${eviction_root}/ws-b" "${eviction_root}/output-base-b" "${eviction_root}/e3-b.log" "${uses[@]}" \
+    --define=evict_gen_salt="${run}-cb" --define=evict_use_salt="${run}-cb") & pid_b=$!
+  rc_a=0; wait "${pid_a}" || rc_a=$?
+  rc_b=0; wait "${pid_b}" || rc_b=$?
+  sleep $(( eviction_min_age_s + 2 ))
+  after="$(eviction_settled_stats)"
+  echo "eviction e2e (E3): two clients rc ${rc_a}/${rc_b}; +$(( $(stat_value "${after}" cas_eviction_evicted_blobs) - $(stat_value "${before}" cas_eviction_evicted_blobs) )) blobs evicted, used $(stat_value "${after}" cas_eviction_bytes_used), pins held $(stat_value "${after}" cas_eviction_pins_held)"
+  if (( rc_a != 0 )); then eviction_fail "(E3) client a failed" "${eviction_root}/e3-a.log"; fi
+  if (( rc_b != 0 )); then eviction_fail "(E3) client b failed" "${eviction_root}/e3-b.log"; fi
+  if (( $(stat_value "${after}" cas_eviction_evicted_blobs) <= $(stat_value "${before}" cas_eviction_evicted_blobs) )) ||
+    (( $(stat_value "${after}" cas_eviction_pins_held) != 0 || $(stat_value "${after}" cas_eviction_write_exhausted) != 0 )); then
+    eviction_fail "(E3) expected eviction under two clients with no pins left" "${e2e_log}"
+  fi
+
+  # E4. Read-through: a stand-in upstream holds the producers' outputs. The
+  # primary fetches them for the consumers, evicts them under a filler build,
+  # and fetches them again for the next consumers.
+  stop_hybrid_primary TERM
+  "${hybrid_server}" serve-vm --listen="${upstream_endpoint}" --root="${eviction_root}/upstream" \
+    --cas-image-size-mib=4096 --memory-mib="${ACTIOND_VM_MEMORY_MIB:-1024}" --cpus=2 \
+    --default-libc=glibc2.35 >"${eviction_root}/upstream-vm.log" 2>&1 &
+  upstream_server_pid="$!"
+  wait_for_port "${e2e_host}" "${upstream_port}" 180
+  log="${eviction_root}/e4-populate.log"
+  (cd "${ws}" && bazel clean) >/dev/null 2>&1
+  (evict_bazel "${upstream_endpoint}" "${ws}" "" "${log}" "${gens[@]}" --define=evict_gen_salt="${run}-up") ||
+    eviction_fail "(E4) populating the upstream failed" "${log}"
+  # The same --root: the primary also restarts on its persisted CAS here.
+  # Local-first without spill, so every consumer runs on the primary.
+  start_eviction_primary --upstream="${upstream_endpoint}" --upstream-tls=off \
+    --execution-mode=local-first --spill-queue-wait-ms=0 --spill-queue-depth=0
+  wait_for_log "${e2e_log}" 'guest upstream ready for' 120
+  wait_for_log "${e2e_log}" 'cas eviction: tracking [1-9][0-9]* blobs' 60 ||
+    eviction_fail "(E4) the restarted primary did not find its CAS" "${e2e_log}"
+
+  local reads_before reads_after
+  before="$(eviction_stats)"
+  log="${eviction_root}/e4-consume.log"
+  (cd "${ws}" && bazel clean) >/dev/null 2>&1
+  (evict_bazel "${endpoint}" "${ws}" "" "${log}" "${uses[@]}" \
+    --define=evict_gen_salt="${run}-up" --define=evict_use_salt="${run}-u1") ||
+    eviction_fail "(E4) consuming upstream outputs failed" "${log}"
+  after="$(eviction_stats)"
+  reads_before=$(( $(upstream_call_stat "${before}" batch_read_blobs) + $(upstream_call_stat "${before}" read_blob) ))
+  reads_after=$(( $(upstream_call_stat "${after}" batch_read_blobs) + $(upstream_call_stat "${after}" read_blob) ))
+  echo "eviction e2e (E4): consumers: $(process_count "${log}" remote) executed, $(( reads_after - reads_before )) read-through calls"
+  if (( reads_after <= reads_before || $(process_count "${log}" remote) < 40 )); then
+    eviction_fail "(E4) expected the consumers to run on inputs read through from the upstream" "${log}"
+  fi
+
+  sleep $(( eviction_min_age_s + 2 ))
+  log="${eviction_root}/e4-filler.log"
+  (evict_bazel "${endpoint}" "${ws}" "" "${log}" "${uses[@]}" \
+    --define=evict_gen_salt="${run}-fill" --define=evict_use_salt="${run}-fill") ||
+    eviction_fail "(E4) the filler build failed" "${log}"
+  sleep $(( eviction_min_age_s + 2 ))
+  eviction_settled_stats >/dev/null
+
+  before="$(eviction_stats)"
+  log="${eviction_root}/e4-refetch.log"
+  (cd "${ws}" && bazel clean) >/dev/null 2>&1
+  (evict_bazel "${endpoint}" "${ws}" "" "${log}" "${uses[@]}" \
+    --define=evict_gen_salt="${run}-up" --define=evict_use_salt="${run}-u2") ||
+    eviction_fail "(E4) consuming evicted upstream outputs failed" "${log}"
+  after="$(eviction_stats)"
+  reads_before=$(( $(upstream_call_stat "${before}" batch_read_blobs) + $(upstream_call_stat "${before}" read_blob) ))
+  reads_after=$(( $(upstream_call_stat "${after}" batch_read_blobs) + $(upstream_call_stat "${after}" read_blob) ))
+  echo "eviction e2e (E4): after eviction: $(process_count "${log}" remote) executed, $(( reads_after - reads_before )) read-through calls"
+  if (( reads_after <= reads_before || $(process_count "${log}" remote) < 40 )); then
+    eviction_fail "(E4) expected the evicted inputs to be read through again" "${log}"
+  fi
+
+  cleanup_eviction_e2e 0
   trap - EXIT
 }
 
@@ -1119,6 +1386,9 @@ run_vm_e2e() {
   fi
   if [[ "${ACTIOND_E2E_HYBRID:-1}" == "1" ]]; then
     run_hybrid_e2e "${server}"
+  fi
+  if [[ "${ACTIOND_E2E_EVICTION:-1}" == "1" ]]; then
+    run_eviction_e2e "${server}"
   fi
 }
 

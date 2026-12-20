@@ -47,9 +47,11 @@ const action_cache = @import("action_cache.zig");
 const action_executor = @import("action_executor.zig");
 const action_runner = @import("action_runner.zig");
 const cas = @import("cas.zig");
+const cas_eviction = @import("cas_eviction.zig");
 const execution_service = @import("execution_service.zig");
 const grpc_call = @import("grpc_call.zig");
 const grpc_record = @import("grpc_record.zig");
+const invocation_stats = @import("invocation_stats.zig");
 const persistent_worker = @import("persistent_worker.zig");
 const protobuf = @import("protobuf_wire.zig");
 const reapi = @import("reapi.zig");
@@ -462,10 +464,15 @@ pub const Config = struct {
     upstream: ?*upstream.Upstream = null,
     /// When queued `either` work goes remote instead (needs `slots`).
     spill: Spill = .{},
-    invocation_stats: InvocationStatsConfig = .{},
+    /// Where per-invocation counters go, shared with the rest of the guest.
+    /// Null keeps them in the scheduler's own registry.
+    invocations: ?*invocation_stats.Registry = null,
     router: Router = .always_local,
     /// Answers WaitExecution for operations that already finished.
     result_store: ?action_cache.Store = null,
+    /// Each execution pins its action here from creation until its last
+    /// waiter lets go of it.
+    eviction: ?*cas_eviction.Tracker = null,
     /// How often a parked waiter wakes to poll its stream's cancellation. The
     /// waiter wakes at once when the execution finishes.
     waiter_poll_ms: u32 = 100,
@@ -508,48 +515,18 @@ pub const Stats = struct {
     /// Scheduler tasks alive now: one per running execution. Queued
     /// executions have none.
     tasks_running: u32 = 0,
+    /// Executions running on the remote backend now.
+    remote_running: u32 = 0,
+    /// Most executions that ran on the remote backend at once.
+    remote_running_peak: u32 = 0,
     /// Executions waiting for a local slot now.
     queued: usize = 0,
 };
 
 /// Per-invocation counters (hybrid task 4.3), keyed by the creating (or, for
-/// `merged`, the joining) waiter's `tool_invocation_id`. An execution that
-/// ran counts once under `local` or `remote` by the side its result came
-/// from, and also under `failures` when that result is an error or a
-/// non-zero exit.
-pub const InvocationCounters = struct {
-    /// Results produced by the local backend (not from a cache).
-    local: u64 = 0,
-    /// Results produced by the upstream (not from a cache).
-    remote: u64 = 0,
-    /// Executions that left the slot queue for the upstream.
-    spilled: u64 = 0,
-    /// Requests that joined an identical in-flight execution.
-    merged: u64 = 0,
-    /// Results answered from an ActionCache (local or upstream).
-    cache_hits: u64 = 0,
-    /// Remote attempts that did not run and went back to local.
-    fallbacks_to_local: u64 = 0,
-    /// Local attempts that could not start the executable and went remote.
-    fallbacks_to_remote: u64 = 0,
-    /// Errors and non-zero exits (not cancellations).
-    failures: u64 = 0,
-};
-
-/// Bounds the memory of the per-invocation counters.
-pub const InvocationStatsConfig = struct {
-    /// An invocation with no activity for this long is dropped.
-    idle_ttl_ns: u64 = 60 * std.time.ns_per_min,
-    /// At most this many invocations are kept; the least recently active is
-    /// dropped to make room.
-    max_invocations: usize = 1024,
-    clock: slot_pool.Clock = .awake,
-};
-
-const InvocationEntry = struct {
-    counters: InvocationCounters = .{},
-    last_active_ns: i64,
-};
+/// `merged`, the joining) waiter's `tool_invocation_id`, kept in an
+/// `invocation_stats.Registry` (bounded; see there).
+pub const InvocationCounters = invocation_stats.ExecutionCounters;
 
 pub const Scheduler = struct {
     allocator: std.mem.Allocator,
@@ -563,15 +540,23 @@ pub const Scheduler = struct {
     pending: std.ArrayListUnmanaged(*Execution) = .empty,
     tasks: std.Io.Group = .init,
     stats: Stats = .{},
-    /// Keys are owned. Guarded by the mutex.
-    invocations: std.StringHashMapUnmanaged(InvocationEntry) = .empty,
+    /// Used when `config.invocations` is null; see `invocationRegistry`.
+    own_invocations: invocation_stats.Registry,
     /// Routing decisions counted by `<route> "<reason>"`. Reasons are static
     /// texts, so there are only a few keys. Keys are owned. Guarded by the
     /// mutex.
     routes: std.StringHashMapUnmanaged(u64) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, config: Config) Scheduler {
-        return .{ .allocator = allocator, .config = config };
+        return .{
+            .allocator = allocator,
+            .config = config,
+            .own_invocations = invocation_stats.Registry.init(allocator, .{}),
+        };
+    }
+
+    fn invocationRegistry(self: *Scheduler) *invocation_stats.Registry {
+        return self.config.invocations orelse &self.own_invocations;
     }
 
     /// Cancels every in-flight execution and waits for the scheduler's tasks.
@@ -587,9 +572,7 @@ pub const Scheduler = struct {
         std.debug.assert(self.pending.items.len == 0);
         self.in_flight.deinit(self.allocator);
         self.pending.deinit(self.allocator);
-        var keys = self.invocations.keyIterator();
-        while (keys.next()) |key| self.allocator.free(key.*);
-        self.invocations.deinit(self.allocator);
+        self.own_invocations.deinit();
         var route_keys = self.routes.keyIterator();
         while (route_keys.next()) |key| self.allocator.free(key.*);
         self.routes.deinit(self.allocator);
@@ -681,21 +664,16 @@ pub const Scheduler = struct {
     /// The counters of one invocation ("" for requests without one), or
     /// null when it has none (never seen, or expired).
     pub fn invocationCounters(self: *Scheduler, io: std.Io, invocation: []const u8) ?InvocationCounters {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        self.expireInvocationsLocked(self.config.invocation_stats.clock.now(io));
-        const entry = self.invocations.get(invocation) orelse return null;
-        return entry.counters;
+        return self.invocationRegistry().executionCounters(io, invocation);
     }
 
     /// Appends `scheduler_*` lines for the control stats call: totals, one
     /// `scheduler_route <route> "<reason>" N` line per routing decision seen,
     /// the slot pool, and one `scheduler_invocation <id> local=N ...` line per
-    /// invocation active within `InvocationStatsConfig.idle_ttl_ns`.
+    /// invocation the registry retains.
     pub fn appendStats(self: *Scheduler, io: std.Io, allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8)) !void {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        self.expireInvocationsLocked(self.config.invocation_stats.clock.now(io));
         const stats = self.stats;
         try out.print(allocator,
             \\scheduler_executions_started {d}
@@ -703,9 +681,11 @@ pub const Scheduler = struct {
             \\scheduler_executions_abandoned {d}
             \\scheduler_spilled {d}
             \\scheduler_tasks_running {d}
+            \\scheduler_remote_running {d}
+            \\scheduler_remote_running_peak {d}
             \\scheduler_queued {d}
             \\
-        , .{ stats.executions_started, stats.waiters_merged, stats.executions_abandoned, stats.spilled, stats.tasks_running, stats.queued });
+        , .{ stats.executions_started, stats.waiters_merged, stats.executions_abandoned, stats.spilled, stats.tasks_running, stats.remote_running, stats.remote_running_peak, stats.queued });
         var routes = self.routes.iterator();
         while (routes.next()) |entry| try out.print(allocator, "scheduler_route {s} {d}\n", .{ entry.key_ptr.*, entry.value_ptr.* });
         if (self.config.slots) |pool| {
@@ -718,23 +698,13 @@ pub const Scheduler = struct {
                 \\
             , .{ slots.capacity, slots.in_use, slots.unslotted_in_use, slots.waiting_invocations });
         }
-        try out.print(allocator, "scheduler_invocations {d}\n", .{self.invocations.count()});
-        var it = self.invocations.iterator();
-        while (it.next()) |entry| {
-            try out.appendSlice(allocator, "scheduler_invocation ");
-            try appendInvocationId(allocator, out, entry.key_ptr.*);
-            const c = entry.value_ptr.counters;
-            try out.print(allocator, " local={d} remote={d} spilled={d} merged={d} cache_hits={d} fallbacks_to_local={d} fallbacks_to_remote={d} failures={d}\n", .{
-                c.local, c.remote, c.spilled, c.merged, c.cache_hits, c.fallbacks_to_local, c.fallbacks_to_remote, c.failures,
-            });
-        }
+        try self.invocationRegistry().appendSchedulerLines(io, allocator, out);
     }
 
     /// Adds one to an invocation's counter. Best effort: without memory for
     /// a new invocation the event is not counted.
     fn countLocked(self: *Scheduler, io: std.Io, invocation: []const u8, comptime field: std.meta.FieldEnum(InvocationCounters)) void {
-        const entry = self.touchInvocationLocked(io, invocation) orelse return;
-        @field(entry.counters, @tagName(field)) += 1;
+        self.invocationRegistry().countExecution(io, invocation, field);
     }
 
     /// Counts one routing decision. Best effort, like `countLocked`.
@@ -771,53 +741,6 @@ pub const Scheduler = struct {
                 if (summary.status_code != .ok or summary.exit_code != 0) self.countLocked(io, execution.invocation_id, .failures);
             },
         }
-    }
-
-    fn touchInvocationLocked(self: *Scheduler, io: std.Io, invocation: []const u8) ?*InvocationEntry {
-        const limits = self.config.invocation_stats;
-        const now = limits.clock.now(io);
-        if (self.invocations.getPtr(invocation)) |entry| {
-            entry.last_active_ns = now;
-            return entry;
-        }
-        const max = @max(limits.max_invocations, 1);
-        if (self.invocations.count() >= max) self.expireInvocationsLocked(now);
-        while (self.invocations.count() >= max) self.evictLeastRecentInvocationLocked();
-        const key = self.allocator.dupe(u8, invocation) catch return null;
-        const result = self.invocations.getOrPut(self.allocator, key) catch {
-            self.allocator.free(key);
-            return null;
-        };
-        result.value_ptr.* = .{ .last_active_ns = now };
-        return result.value_ptr;
-    }
-
-    fn expireInvocationsLocked(self: *Scheduler, now: i64) void {
-        const ttl: i64 = @intCast(@min(self.config.invocation_stats.idle_ttl_ns, std.math.maxInt(i64)));
-        var it = self.invocations.iterator();
-        while (it.next()) |entry| {
-            if (now - entry.value_ptr.last_active_ns < ttl) continue;
-            const key = entry.key_ptr.*;
-            // Removal leaves a tombstone; iteration stays valid.
-            self.invocations.removeByPtr(entry.key_ptr);
-            self.allocator.free(key);
-        }
-    }
-
-    fn evictLeastRecentInvocationLocked(self: *Scheduler) void {
-        var oldest: ?*[]const u8 = null;
-        var oldest_ns: i64 = std.math.maxInt(i64);
-        var it = self.invocations.iterator();
-        while (it.next()) |entry| {
-            if (entry.value_ptr.last_active_ns < oldest_ns) {
-                oldest_ns = entry.value_ptr.last_active_ns;
-                oldest = entry.key_ptr;
-            }
-        }
-        const key_ptr = oldest orelse return;
-        const key = key_ptr.*;
-        self.invocations.removeByPtr(key_ptr);
-        self.allocator.free(key);
     }
 
     const Attached = struct {
@@ -859,7 +782,10 @@ pub const Scheduler = struct {
         }
 
         const execution = try Execution.create(self.allocator, request, action_digest, ctx, invocation);
-        errdefer execution.destroy(self.allocator);
+        errdefer execution.destroy(self.allocator, io);
+        // Queued, running locally or uploading inputs for a remote run: its
+        // inputs stay until it finishes, whichever way it ends.
+        execution.pin = try cas_eviction.acquire(self.config.eviction, io, .action, action_digest);
         try self.in_flight.put(self.allocator, execution.key, execution);
         self.stats.executions_started += 1;
         return .{ .execution = execution, .created = true };
@@ -987,6 +913,10 @@ pub const Scheduler = struct {
             return self.finishLocked(io, execution, .{ .failure = .{ .err = err, .status = .{} } });
         };
         self.stats.tasks_running += 1;
+        if (side == .remote) {
+            self.stats.remote_running += 1;
+            self.stats.remote_running_peak = @max(self.stats.remote_running_peak, self.stats.remote_running);
+        }
     }
 
     /// Gives back the execution's slot, if it holds one. Callers run
@@ -1055,7 +985,7 @@ pub const Scheduler = struct {
         }
         const destroy = self.releaseLocked(execution);
         self.mutex.unlock(io);
-        if (destroy) execution.destroy(self.allocator);
+        if (destroy) execution.destroy(self.allocator, io);
     }
 
     fn removeLocked(self: *Scheduler, execution: *Execution) void {
@@ -1078,6 +1008,7 @@ pub const Scheduler = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.stats.tasks_running -= 1;
+        if (execution.side == .remote) self.stats.remote_running -= 1;
         self.releaseSlotLocked(io, execution);
         self.completeLocked(io, execution, outcome);
         self.startGrantedLocked(io);
@@ -1118,7 +1049,7 @@ pub const Scheduler = struct {
                 } else if (!execution.local_tried and (execution.placement.route == .remote_preferred or execution.placement.route == .either)) {
                     execution.held = result;
                     self.countLocked(io, execution.invocation_id, .fallbacks_to_local);
-                    self.countFallbackLocked(fallback_reason);
+                    self.countFallbackLocked(io, execution.invocation_id, fallback_reason);
                     logFallback(execution, result, fallback_reason);
                     return self.admitLocalLocked(io, execution);
                 } else if (execution.placement.route == .remote_only and result.failure.err == error.RemoteUnavailable) {
@@ -1151,7 +1082,9 @@ pub const Scheduler = struct {
 
     /// Counts one fallback to local under `fallback_to_local "<reason>"` in
     /// the route stats. Best effort, like `countRouteLocked`.
-    fn countFallbackLocked(self: *Scheduler, reason: []const u8) void {
+    /// Also counts it for the invocation, by reason.
+    fn countFallbackLocked(self: *Scheduler, io: std.Io, invocation: []const u8, reason: []const u8) void {
+        if (fallbackReasonKind(reason)) |kind| self.invocationRegistry().countFallbackReason(io, invocation, kind);
         var buffer: [256]u8 = undefined;
         const key = std.fmt.bufPrint(&buffer, "fallback_to_local \"{s}\"", .{reason}) catch return;
         self.bumpRouteKeyLocked(key);
@@ -1200,7 +1133,7 @@ pub const Scheduler = struct {
         self.removeLocked(execution);
         execution.outcome = outcome;
         execution.done.set(io);
-        if (self.releaseLocked(execution)) execution.destroy(self.allocator);
+        if (self.releaseLocked(execution)) execution.destroy(self.allocator, io);
     }
 
     fn waitAndDeliver(
@@ -1269,6 +1202,13 @@ pub const fallback_reasons = struct {
     pub const infrastructure = "upstream infrastructure error";
 };
 
+fn fallbackReasonKind(reason: []const u8) ?invocation_stats.FallbackReason {
+    inline for (@typeInfo(invocation_stats.FallbackReason).@"enum".fields) |field| {
+        if (std.mem.eql(u8, reason, @field(fallback_reasons, field.name))) return @field(invocation_stats.FallbackReason, field.name);
+    }
+    return null;
+}
+
 fn fallbackReasonOf(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.RemoteUnavailable => fallback_reasons.unavailable,
@@ -1306,18 +1246,12 @@ fn logFallback(execution: *const Execution, remote: Outcome, reason: []const u8)
     });
 }
 
-/// Writes a client-supplied invocation id as one stats token: "-" when
-/// empty, at most 64 bytes, bytes outside printable ASCII (and spaces) as '?'.
-fn appendInvocationId(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), id: []const u8) !void {
-    if (id.len == 0) return out.append(allocator, '-');
-    for (id[0..@min(id.len, 64)]) |byte| {
-        try out.append(allocator, if (std.ascii.isPrint(byte) and byte != ' ') byte else '?');
-    }
-}
+/// Writes a client-supplied invocation id as one stats token.
+const appendInvocationId = invocation_stats.appendId;
 
 /// What the scheduler reads from a done Operation, borrowed from its bytes.
 /// Best effort: null when the bytes do not parse.
-const OperationSummary = struct {
+pub const OperationSummary = struct {
     status_code: reapi.StatusCode = .ok,
     status_message: []const u8 = "",
     has_result: bool = false,
@@ -1327,7 +1261,7 @@ const OperationSummary = struct {
     /// (`action_runner.ExecFailure`): nothing ran.
     executable_unavailable: bool = false,
 
-    fn parse(bytes: []const u8) ?OperationSummary {
+    pub fn parse(bytes: []const u8) ?OperationSummary {
         var reader = protobuf.Reader.init(bytes);
         const operation = reapi.Operation.decode(&reader) catch return null;
         var out = OperationSummary{};
@@ -1401,6 +1335,8 @@ const Execution = struct {
     spill_candidate: std.atomic.Value(bool) = .init(false),
     /// A local failure kept while the execution is retried remotely.
     held: ?Outcome = null,
+    /// Eviction pin on the action, from creation until `destroy`.
+    pin: cas_eviction.Pin = .none,
 
     const Phase = enum { routing, queued, running };
 
@@ -1457,7 +1393,8 @@ const Execution = struct {
         };
     }
 
-    fn destroy(self: *Execution, allocator: std.mem.Allocator) void {
+    fn destroy(self: *Execution, allocator: std.mem.Allocator, io: std.Io) void {
+        self.pin.release(io);
         if (self.done.isSet()) self.outcome.deinit(allocator);
         if (self.held) |*held| held.deinit(allocator);
         self.ctx.deinit(allocator);
@@ -1768,6 +1705,7 @@ const Harness = struct {
     up: ?*upstream.Upstream = null,
     slots: ?*slot_pool.Pool = null,
     routes: FixedRouter = .{},
+    eviction: ?*cas_eviction.Tracker = null,
     scheduler: Scheduler = undefined,
     group: std.Io.Group = .init,
 
@@ -1779,6 +1717,7 @@ const Harness = struct {
             .slots = self.slots,
             .router = self.routes.router(),
             .waiter_poll_ms = 5,
+            .eviction = self.eviction,
         });
     }
 
@@ -1879,6 +1818,66 @@ test "first waiter cancelling leaves the execution running for the second" {
     try testing.expectEqual(@as(i32, 7), try second.finalExitCode());
     try testing.expectEqual(@as(u32, 1), h.fake.calls.load(.acquire));
     try testing.expectEqual(@as(u32, 0), h.fake.cancelled.load(.acquire));
+}
+
+test "an execution pins its action until it finishes, however it ends" {
+    var tracker = cas_eviction.Tracker.init(testing.allocator);
+    defer tracker.deinit();
+    const Held = struct {
+        fn zero(t: *cas_eviction.Tracker) bool {
+            return t.pins.heldCount() == 0;
+        }
+    };
+
+    // Success, with merged waiters: one pin, gone once delivered.
+    {
+        var h = Harness{ .eviction = &tracker };
+        h.start();
+        defer h.finish();
+        var waiters: [3]TestWaiter = @splat(.{});
+        defer for (&waiters) |*w| w.deinit();
+        const digest = cas.Digest.fromBytes("pinned action");
+        for (&waiters) |*w| try h.spawnExecute(w, digest);
+        try h.waitForWaiters(digest, 3);
+        try testing.expectEqual(@as(u64, 1), tracker.pins.heldCount());
+        h.fake.gate.set(testing.io);
+        try h.group.await(testing.io);
+        for (&waiters) |*w| try w.result;
+        try testing.expectEqual(@as(u64, 0), tracker.pins.heldCount());
+    }
+    // A backend error.
+    {
+        var h = Harness{ .eviction = &tracker };
+        h.fake.fail_with = error.SandboxSetupFailed;
+        h.start();
+        defer h.finish();
+        var waiter = TestWaiter{};
+        defer waiter.deinit();
+        const digest = cas.Digest.fromBytes("failing pinned action");
+        try h.spawnExecute(&waiter, digest);
+        try h.waitForWaiters(digest, 1);
+        try testing.expectEqual(@as(u64, 1), tracker.pins.heldCount());
+        h.fake.gate.set(testing.io);
+        try h.group.await(testing.io);
+        try testing.expectError(error.SandboxSetupFailed, waiter.result);
+        try testing.expectEqual(@as(u64, 0), tracker.pins.heldCount());
+    }
+    // Every waiter leaves a running execution: released once it stops.
+    {
+        var h = Harness{ .eviction = &tracker };
+        h.start();
+        defer h.finish();
+        var waiter = TestWaiter{};
+        defer waiter.deinit();
+        const digest = cas.Digest.fromBytes("abandoned pinned action");
+        try h.spawnExecute(&waiter, digest);
+        try h.waitForWaiters(digest, 1);
+        try testing.expectEqual(@as(u64, 1), tracker.pins.heldCount());
+        waiter.cancellation.store(true, .release);
+        try waitFinished(&waiter);
+        try testing.expectError(error.ExecutionCancelled, waiter.result);
+        try waitUntil("the cancelled run to release its pin", &tracker, Held.zero);
+    }
 }
 
 test "last waiter cancelling cancels the execution and a new request starts fresh" {
@@ -1988,6 +1987,38 @@ test "different digests run concurrently" {
     try a.result;
     try b.result;
     try testing.expectEqual(@as(u32, 2), h.fake.max_running.load(.acquire));
+}
+
+test "the stats count remote executions running now and at most at once" {
+    var h = Harness{ .with_remote = true };
+    h.routes.placement = .{ .route = .remote_preferred, .reason = "test" };
+    h.start();
+    defer h.finish();
+    var waiters: [3]TestWaiter = @splat(.{});
+    defer for (&waiters) |*w| w.deinit();
+    const names = [_][]const u8{ "remote a", "remote b", "remote c" };
+    for (&waiters, names) |*w, name| try h.spawnExecute(w, cas.Digest.fromBytes(name));
+    try waitUntil("three remote executions running", &h.remote, struct {
+        fn f(fake: *FakeBackend) bool {
+            return fake.running.load(.acquire) == 3;
+        }
+    }.f);
+    const during = h.scheduler.snapshotStats(testing.io);
+    try testing.expectEqual(@as(u32, 3), during.remote_running);
+    try testing.expectEqual(@as(u32, 3), during.remote_running_peak);
+
+    h.remote.gate.set(testing.io);
+    try h.group.await(testing.io);
+    for (&waiters) |*w| try w.result;
+    const after = h.scheduler.snapshotStats(testing.io);
+    try testing.expectEqual(@as(u32, 0), after.remote_running);
+    try testing.expectEqual(@as(u32, 3), after.remote_running_peak);
+    try testing.expectEqual(@as(u32, 0), h.fake.calls.load(.acquire));
+
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try h.scheduler.appendStats(testing.io, testing.allocator, &out);
+    try testing.expect(std.mem.indexOf(u8, out.items, "scheduler_remote_running 0\nscheduler_remote_running_peak 3\n") != null);
 }
 
 test "skip_cache_lookup requests do not join executions that may answer from the cache" {
@@ -2597,6 +2628,7 @@ const SlotHarness = struct {
         with_remote: bool = false,
         up: ?*upstream.Upstream = null,
         spill: Spill = .{ .max_queue_wait_ns = 0 },
+        eviction: ?*cas_eviction.Tracker = null,
     };
 
     fn start(self: *SlotHarness, capacity: u32, router: Router) void {
@@ -2615,6 +2647,7 @@ const SlotHarness = struct {
             .spill = extra.spill,
             .router = router,
             .waiter_poll_ms = 2,
+            .eviction = extra.eviction,
         });
     }
 
@@ -2682,8 +2715,10 @@ test "queued executions hold no task and slots go round-robin across invocations
 }
 
 test "cancelling a queued execution takes it out of the slot queue" {
+    var tracker = cas_eviction.Tracker.init(testing.allocator);
+    defer tracker.deinit();
     var h = SlotHarness{};
-    h.start(1, .always_local);
+    h.startWith(1, .always_local, .{ .eviction = &tracker });
     defer h.finish();
     var running = TestWaiter{};
     defer running.deinit();
@@ -2703,15 +2738,20 @@ test "cancelling a queued execution takes it out of the slot queue" {
             return c.h.scheduler.waiterCount(testing.io, cas.Digest.fromBytes("second")) == 2;
         }
     }.f);
+    // One eviction pin per execution, running or queued, not per waiter.
+    try testing.expectEqual(@as(u64, 2), tracker.pins.heldCount());
 
     queued.cancellation.store(true, .release);
     try waitFinished(&queued);
     try testing.expectError(error.ExecutionCancelled, queued.result);
     try testing.expectEqual(@as(usize, 1), h.pool.snapshot(testing.io).queued);
+    try testing.expectEqual(@as(u64, 2), tracker.pins.heldCount());
 
     merged.cancellation.store(true, .release);
     try waitFinished(&merged);
     try testing.expectError(error.ExecutionCancelled, merged.result);
+    // The abandoned queued execution let go of its inputs.
+    try testing.expectEqual(@as(u64, 1), tracker.pins.heldCount());
     const pool_after = h.pool.snapshot(testing.io);
     try testing.expectEqual(@as(usize, 0), pool_after.queued);
     try testing.expectEqual(@as(u32, 1), pool_after.in_use);
@@ -2733,6 +2773,7 @@ test "cancelling a queued execution takes it out of the slot queue" {
     try waitFinished(&later);
     try later.result;
     try testing.expectEqual(@as(u32, 0), h.pool.snapshot(testing.io).in_use);
+    try testing.expectEqual(@as(u64, 0), tracker.pins.heldCount());
 }
 
 test "persistent-worker actions are admitted without a slot" {
@@ -2774,12 +2815,12 @@ fn executeOnce(h: *Harness, waiter: *TestWaiter, name: []const u8) void {
 }
 
 test "remote-preferred work runs locally once when the upstream fails for an infrastructure reason" {
-    const Case = struct { err: anyerror, reason: []const u8 };
+    const Case = struct { err: anyerror, reason: []const u8, by_reason: invocation_stats.RequestCounters };
     const cases = [_]Case{
-        .{ .err = error.RemoteUnavailable, .reason = fallback_reasons.unavailable },
-        .{ .err = error.RemoteRejected, .reason = fallback_reasons.rejected },
-        .{ .err = error.RemoteStreamLost, .reason = fallback_reasons.infrastructure },
-        .{ .err = error.RemoteInfrastructure, .reason = fallback_reasons.infrastructure },
+        .{ .err = error.RemoteUnavailable, .reason = fallback_reasons.unavailable, .by_reason = .{ .fallback_unavailable = 1 } },
+        .{ .err = error.RemoteRejected, .reason = fallback_reasons.rejected, .by_reason = .{ .fallback_rejected = 1 } },
+        .{ .err = error.RemoteStreamLost, .reason = fallback_reasons.infrastructure, .by_reason = .{ .fallback_infrastructure = 1 } },
+        .{ .err = error.RemoteInfrastructure, .reason = fallback_reasons.infrastructure, .by_reason = .{ .fallback_infrastructure = 1 } },
     };
     for (cases) |case| {
         for ([_][]const u8{ routing_policy.reasons.remote_first_default, routing_policy.reasons.remote_preferred_mnemonic }) |route_reason| {
@@ -2797,6 +2838,8 @@ test "remote-preferred work runs locally once when the upstream fails for an inf
             try testing.expectEqual(@as(u32, 1), h.fake.calls.load(.acquire));
             // Exit 7 is a genuine failure of a local run.
             try testing.expectEqual(InvocationCounters{ .local = 1, .fallbacks_to_local = 1, .failures = 1 }, h.scheduler.invocationCounters(testing.io, "").?);
+            // ... and by reason, for the invocation's build summary.
+            try testing.expectEqual(case.by_reason, h.scheduler.invocationRegistry().counters(testing.io, "").?.requests);
 
             var stats: std.ArrayListUnmanaged(u8) = .empty;
             defer stats.deinit(testing.allocator);
@@ -3519,9 +3562,11 @@ test "routing decisions are counted by route and reason in the stats text" {
 test "per-invocation counters expire when idle, are capped, and are listed in the stats text" {
     var now = std.atomic.Value(i64).init(0);
     var fake = FakeBackend{};
+    var registry = invocation_stats.Registry.init(testing.allocator, .{ .idle_ttl_ns = 100, .max_invocations = 2, .clock = .{ .manual = &now } });
+    defer registry.deinit();
     var s = Scheduler.init(testing.allocator, .{
         .local = fake.backend(),
-        .invocation_stats = .{ .idle_ttl_ns = 100, .max_invocations = 2, .clock = .{ .manual = &now } },
+        .invocations = &registry,
     });
     defer s.deinit(testing.io);
     const count = struct {

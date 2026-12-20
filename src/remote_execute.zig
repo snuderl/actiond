@@ -31,7 +31,9 @@
 //! 4. Upstream reporting missing inputs (FAILED_PRECONDITION with MISSING
 //!    violations, as a gRPC status or in the ExecuteResponse) drops the memo
 //!    for the named digests, re-walks the whole tree without the memo,
-//!    uploads what is missing and executes once more.
+//!    reading the directories only the upstream has (which the first walk
+//!    trusts, see `walkTree`), uploads what is missing and executes once
+//!    more.
 //!
 //! Errors the scheduler acts on (see `scheduler.zig`, fallbacks):
 //! - `error.RemoteUnavailable`: the upstream is offline or unreachable, or
@@ -104,13 +106,28 @@ pub const Stats = struct {
     bytes_uploaded: u64 = 0,
     memo_hits: u64 = 0,
     /// Executions whose inputs needed no FindMissingBlobs call: the input
-    /// tree was memoised and the Action and Command were uploaded blind.
+    /// tree was memoised, the Action and Command were uploaded blind, and
+    /// remembered upstream answers covered the rest.
     find_missing_skipped: u64 = 0,
+    /// Input blobs whose upstream presence came from a remembered answer
+    /// (`upstream.BlobPresence`) instead of a FindMissingBlobs call.
+    presence_answers: u64 = 0,
     /// Input Directories read from the upstream because the local CAS
     /// lacked them, so the walk could check their subtrees.
     upstream_directory_reads: u64 = 0,
+    /// Input Directories the local CAS lacked that a first attempt trusted
+    /// the upstream to hold with their subtrees (see `walkTree`).
+    upstream_directories_trusted: u64 = 0,
     missing_input_retries: u64 = 0,
     local_ac_writes: u64 = 0,
+    /// Time (`Config.clock` ns, summed over executions) spent making sure
+    /// the upstream has the inputs: tree walk, FindMissingBlobs, uploads.
+    inputs_ns: u64 = 0,
+    /// Time from sending Execute until the done Operation arrived,
+    /// resumes and missing-input recoveries included.
+    execute_ns: u64 = 0,
+    /// Time recording successful results in the local ActionCache.
+    record_ns: u64 = 0,
 };
 
 /// Status codes that, without an ActionResult, mean the upstream refused the
@@ -129,7 +146,8 @@ pub const RemoteBackend = struct {
     config: Config,
     mutex: std.Io.Mutex = .init,
     /// Directory digest -> expiry (`config.clock` ns): the directory and its
-    /// whole subtree were present upstream when last checked.
+    /// whole subtree were present upstream when last checked, except for
+    /// subdirectories a first attempt trusted (see `walkTree`).
     memo: std.AutoHashMapUnmanaged(cas.Digest, i64) = .empty,
     stats: Stats = .{},
 
@@ -183,7 +201,13 @@ pub const RemoteBackend = struct {
         defer if (action) |*loaded| loaded.deinit(allocator);
         var loaded_action: ?reapi.Action = if (action) |loaded| loaded.action else null;
 
+        const inputs_started = self.config.clock.now(io);
         try self.ensureInputs(io, allocator, options, job.action_digest, loaded_action, .use_memo);
+        const execute_started = self.config.clock.now(io);
+        self.bump(io, .inputs_ns, elapsedNs(inputs_started, execute_started));
+        // Set once the done Operation arrived; error paths end at return.
+        var execute_ended: ?i64 = null;
+        defer self.bump(io, .execute_ns, elapsedNs(execute_started, execute_ended orelse self.config.clock.now(io)));
         var retried = false;
         while (true) {
             const done = self.executeUpstream(io, allocator, options, job) catch |err| switch (err) {
@@ -205,7 +229,10 @@ pub const RemoteBackend = struct {
             defer allocator.free(done);
             switch (try classifyDone(allocator, done, status)) {
                 .success => {
+                    const record_started = self.config.clock.now(io);
+                    execute_ended = record_started;
                     self.recordLocally(io, allocator, job.action_digest, loaded_action, done, cancellation);
+                    self.bump(io, .record_ns, elapsedNs(record_started, self.config.clock.now(io)));
                     return rewriteOperationName(allocator, done, job.operation_name);
                 },
                 .unavailable => return error.RemoteUnavailable,
@@ -287,7 +314,12 @@ pub const RemoteBackend = struct {
         // The Action and Command are new for almost every action and small:
         // when they are local they are uploaded without asking, so an action
         // whose input tree is memoised needs no FindMissingBlobs round trip.
-        // An Action we could not load (only the upstream has it) is checked.
+        // An Action we could not load is one Bazel did not send because our
+        // union FindMissingBlobs had just found it upstream: on the first
+        // attempt it is not checked again (one upstream round trip per
+        // action, ~180 ms to BuildBuddy). Should the upstream have lost it
+        // since, Execute answers MISSING and the retry (`ignore_memo`)
+        // checks it.
         var blind: [2]cas.Digest = undefined;
         var blind_len: usize = 0;
         if (action) |value| {
@@ -305,7 +337,7 @@ pub const RemoteBackend = struct {
                 }
             }
         }
-        try walk.add(action_digest);
+        if (action != null or mode == .ignore_memo) try walk.add(action_digest);
         if (action) |value| {
             if (value.command_digest) |digest| try walk.add(try cas.Digest.fromReapi(digest));
             if (value.input_root_digest) |digest| try self.walkTree(io, allocator, &walk, try cas.Digest.fromReapi(digest), mode, options);
@@ -315,10 +347,32 @@ pub const RemoteBackend = struct {
 
         var missing: std.ArrayListUnmanaged(cas.Digest) = .empty;
         defer missing.deinit(allocator);
-        if (walk.candidates.items.len == 0) {
+        // On the first attempt, what the upstream answered moments ago (the
+        // union FindMissingBlobs Bazel's check went through, or an earlier
+        // action's) stands in for asking again. Only a remembered "missing"
+        // for a blob we hold is used: one we lack is asked about, so that an
+        // input is reported absent only on a fresh answer.
+        var ask: std.ArrayListUnmanaged(cas.Digest) = .empty;
+        defer ask.deinit(allocator);
+        const presence = if (mode == .use_memo) self.config.upstream.blob_presence else null;
+        if (presence) |known| {
+            var answered: u64 = 0;
+            for (walk.candidates.items) |digest| switch (known.lookup(io, options.instance_name, digest)) {
+                .unknown => try ask.append(allocator, digest),
+                .present => answered += 1,
+                .missing => if (self.config.blob_store.has(io, digest) catch false) {
+                    answered += 1;
+                    try missing.append(allocator, digest);
+                } else try ask.append(allocator, digest),
+            };
+            self.bump(io, .presence_answers, answered);
+        } else {
+            try ask.appendSlice(allocator, walk.candidates.items);
+        }
+        if (ask.items.len == 0) {
             self.bump(io, .find_missing_skipped, 1);
         } else {
-            try self.findMissing(io, allocator, options, walk.candidates.items, &missing);
+            try self.findMissing(io, allocator, options, ask.items, &missing);
         }
 
         var absent: std.ArrayListUnmanaged(cas.Digest) = .empty;
@@ -346,14 +400,23 @@ pub const RemoteBackend = struct {
     }
 
     /// Breadth-first over the input tree. A memoised directory is neither
-    /// checked nor descended into. A directory the local CAS lacks is read
-    /// from the upstream: Bazel does not upload a Directory our union
-    /// FindMissingBlobs reported present, but the upstream having it says
-    /// nothing about its subtree (an earlier partial upload, eviction), and
-    /// the blobs below it may exist only here. A directory neither side has
-    /// is still checked upstream (it then fails as missing) but cannot be
-    /// descended into, so nothing from this walk is memoised. Goes one level
-    /// at a time so the upstream reads of a level share one BatchReadBlobs.
+    /// checked nor descended into.
+    ///
+    /// A directory the local CAS lacks is one Bazel did not upload because
+    /// our union FindMissingBlobs found it upstream. On the first attempt
+    /// (`use_memo`) it is trusted with its subtree: neither checked nor
+    /// read. Reading it costs one upstream round trip per tree level, and
+    /// the external trees every JVM action has (JDK, Maven jars) are many
+    /// levels deep: on a large JVM build with new action keys that was 1.75 s
+    /// per action and doubled the build. The trust can be wrong (an earlier
+    /// partial upload, eviction below a directory the upstream kept): the
+    /// upstream then fails Execute with MISSING and the retry walks with
+    /// `ignore_memo`, which reads such directories from the upstream and
+    /// checks their subtrees, since the blobs below may exist only here.
+    /// There a directory neither side has is still checked upstream (it then
+    /// fails as missing) but cannot be descended into, so nothing from that
+    /// walk is memoised. Goes one level at a time so the upstream reads of a
+    /// level share one BatchReadBlobs.
     fn walkTree(
         self: *RemoteBackend,
         io: std.Io,
@@ -379,6 +442,10 @@ pub const RemoteBackend = struct {
                 if (!try walk.visitDirectory(digest)) continue;
                 if (mode == .use_memo and self.memoFresh(io, digest, now)) {
                     self.bump(io, .memo_hits, 1);
+                    continue;
+                }
+                if (mode == .use_memo and !digest.isEmpty() and !(self.config.blob_store.has(io, digest) catch false)) {
+                    self.bump(io, .upstream_directories_trusted, 1);
                     continue;
                 }
                 try walk.add(digest);
@@ -487,6 +554,7 @@ pub const RemoteBackend = struct {
             for (chunk, 0..) |digest, index| request[index] = digest.toReapi(&hashes[index]);
             self.config.upstream.findMissingBlobs(io, allocator, options, request[0..chunk.len], answers[0..chunk.len]) catch |err| return mapUpstreamError(err);
             for (chunk, answers[0..chunk.len]) |digest, is_missing| {
+                if (self.config.upstream.blob_presence) |presence| presence.record(io, options.instance_name, digest, is_missing);
                 if (is_missing) try missing.append(allocator, digest);
             }
         }
@@ -536,6 +604,9 @@ pub const RemoteBackend = struct {
             try setStatus(allocator, options.status.?, code, "uploading blobs/{s}/{d} to the upstream failed", .{ entry.digest.formatHex(&hash), entry.digest.size_bytes });
             return error.RemoteRejected;
         }
+        if (self.config.upstream.blob_presence) |presence| {
+            for (batch.blobs.items) |entry| presence.record(io, options.instance_name, entry.digest, false);
+        }
         self.bump(io, .blobs_uploaded, blobs.len);
         self.bump(io, .bytes_uploaded, batch.bytes);
         batch.clear();
@@ -561,6 +632,7 @@ pub const RemoteBackend = struct {
                 else => mapUpstreamError(err),
             };
         };
+        if (self.config.upstream.blob_presence) |presence| presence.record(io, options.instance_name, digest, false);
         self.bump(io, .blobs_uploaded, 1);
         self.bump(io, .bytes_uploaded, digest.size_bytes);
     }
@@ -788,6 +860,10 @@ pub const RemoteBackend = struct {
         @field(self.stats, @tagName(field)) += amount;
     }
 };
+
+fn elapsedNs(start: i64, end: i64) u64 {
+    return if (end > start) @intCast(end - start) else 0;
+}
 
 fn freeContents(allocator: std.mem.Allocator, contents: []const ?[]u8) void {
     for (contents) |bytes| {
@@ -1386,41 +1462,123 @@ test "remote execution uploads only what the upstream lacks and relays the resul
     try testing.expectEqualStrings(f.action.toReapi(&hash).hash, f.fake.last_execute.?.action_digest.hash);
 }
 
-test "a directory only the upstream has is read from it so its subtree is still checked" {
+test "remembered upstream answers replace the FindMissingBlobs call" {
+    var f: Fixture = undefined;
+    try f.init(.{});
+    defer f.deinit();
+    const presence = try testing.allocator.create(upstream.BlobPresence);
+    defer testing.allocator.destroy(presence);
+    presence.* = .{};
+    f.remote.config.upstream.blob_presence = presence;
+    // What the union FindMissingBlobs learned while Bazel checked its
+    // inputs: the upstream has the small file and lacks the rest.
+    var small_hash: [64]u8 = undefined;
+    _ = try f.fake.putBlob(testing.io, small_bytes, &small_hash);
+    presence.record(testing.io, "main", f.small, false);
+    for ([_]cas.Digest{ f.root, f.sub, f.large }) |digest| presence.record(testing.io, "main", digest, true);
+    try f.scriptSuccess(0);
+
+    const operation = try f.run();
+    defer testing.allocator.free(operation);
+
+    const stats = f.remote.snapshotStats(testing.io);
+    try testing.expectEqual(@as(u32, 0), f.fake.callCount(.find_missing_blobs));
+    try testing.expectEqual(@as(u64, 1), stats.find_missing_skipped);
+    try testing.expectEqual(@as(u64, 4), stats.presence_answers);
+    // Action, Command, both Directories and the large file.
+    try testing.expectEqual(@as(u64, 5), stats.blobs_uploaded);
+    var hash: [64]u8 = undefined;
+    try testing.expect(f.fake.hasBlob(testing.io, f.large.toReapi(&hash)));
+    try testing.expect(f.fake.hasBlob(testing.io, f.sub.toReapi(&hash)));
+    // Uploads are remembered as present.
+    try testing.expectEqual(upstream.BlobPresence.Answer.present, presence.lookup(testing.io, "main", f.root));
+    try testing.expectEqual(upstream.BlobPresence.Answer.present, presence.lookup(testing.io, "main", f.large));
+}
+
+test "a remembered miss for a blob we lack is asked again, not reported missing" {
+    var f: Fixture = undefined;
+    try f.init(.{ .store_large = false });
+    defer f.deinit();
+    const presence = try testing.allocator.create(upstream.BlobPresence);
+    defer testing.allocator.destroy(presence);
+    presence.* = .{};
+    f.remote.config.upstream.blob_presence = presence;
+    // The upstream gained the large file since it last said it lacked it.
+    var large_hash: [64]u8 = undefined;
+    _ = try f.fake.putBlob(testing.io, large_bytes, &large_hash);
+    for ([_]cas.Digest{ f.root, f.sub, f.small, f.large }) |digest| presence.record(testing.io, "main", digest, true);
+    try f.scriptSuccess(0);
+
+    const operation = try f.run();
+    defer testing.allocator.free(operation);
+
+    const stats = f.remote.snapshotStats(testing.io);
+    try testing.expectEqual(@as(u32, 1), f.fake.callCount(.find_missing_blobs));
+    try testing.expectEqual(@as(u64, 3), stats.presence_answers);
+    try testing.expectEqual(@as(u64, 0), stats.find_missing_skipped);
+    // The fresh answer replaced the stale one.
+    try testing.expectEqual(upstream.BlobPresence.Answer.present, presence.lookup(testing.io, "main", f.large));
+}
+
+test "a directory only the upstream has is trusted first, then read on a MISSING retry" {
     // BuildBuddy has `sub` (an earlier partial upload, or eviction of its
     // children) but not the large file under it, which only Bazel uploaded
-    // to us. Without descending into `sub` the walk never checks the file
-    // and the upstream fails Execute with "could not get input tree".
+    // to us. The first attempt trusts `sub` without reading it; Execute then
+    // fails with MISSING for the file, and the retry descends into `sub`
+    // and uploads it.
     var f: Fixture = undefined;
     try f.init(.{ .sub_upstream_only = true });
     defer f.deinit();
-    try f.scriptSuccess(0);
+    var evicting = EvictingUpstream{ .inner = f.fake.interface(), .target = f.large, .missing_answers = 1 };
+    f.remote.config.upstream = evicting.interface();
 
-    testing.allocator.free(try f.run());
+    const operation = try f.run();
+    defer testing.allocator.free(operation);
 
+    try testing.expectEqual(@as(u32, 2), evicting.executes);
     var hash: [64]u8 = undefined;
     try testing.expect(f.fake.hasBlob(testing.io, f.large.toReapi(&hash)));
     try testing.expect(f.fake.hasBlob(testing.io, f.small.toReapi(&hash)));
     const stats = f.remote.snapshotStats(testing.io);
-    // Root, small, sub, sub2 and large (the Action and Command go blind).
-    try testing.expectEqual(@as(u64, 5), stats.blobs_checked);
-    try testing.expectEqual(@as(u32, 1), f.fake.callCount(.write_blob));
-    // Both upstream-only siblings came in one read.
+    // First attempt: sub and sub2 trusted, nothing read from the upstream.
+    try testing.expectEqual(@as(u64, 2), stats.upstream_directories_trusted);
+    // Retry: both upstream-only siblings came in one read.
     try testing.expectEqual(@as(u64, 2), stats.upstream_directory_reads);
     try testing.expectEqual(@as(u32, 1), f.fake.callCount(.batch_read_blobs));
-    // The whole tree was verified, so it is memoised.
-    try testing.expectEqual(@as(usize, 3), f.remote.memoCount(testing.io));
+    try testing.expectEqual(@as(u32, 1), f.fake.callCount(.write_blob));
+    try testing.expectEqual(@as(u64, 1), stats.missing_input_retries);
+}
+
+test "a directory trusted upstream costs no upstream reads when the upstream has its subtree" {
+    var f: Fixture = undefined;
+    try f.init(.{ .sub_upstream_only = true });
+    defer f.deinit();
+    var hash: [64]u8 = undefined;
+    _ = try f.fake.putBlob(testing.io, large_bytes, &hash);
+    try f.scriptSuccess(0);
+
+    testing.allocator.free(try f.run());
+
+    const stats = f.remote.snapshotStats(testing.io);
+    try testing.expectEqual(@as(u64, 2), stats.upstream_directories_trusted);
+    try testing.expectEqual(@as(u64, 0), stats.upstream_directory_reads);
+    try testing.expectEqual(@as(u32, 0), f.fake.callCount(.batch_read_blobs));
+    // Only the root and the small file were checked.
+    try testing.expectEqual(@as(u64, 2), stats.blobs_checked);
+    try testing.expectEqual(@as(u64, 0), stats.missing_input_retries);
 }
 
 test "a directory missing locally and upstream fails with MISSING for it" {
     var f: Fixture = undefined;
     try f.init(.{ .sub_upstream_only = true });
     defer f.deinit();
-    // Forget `sub` upstream too: nobody can supply its subtree.
+    // Forget `sub` upstream too: nobody can supply its subtree. The first
+    // attempt trusts it; the upstream answers MISSING for it.
     f.fake.deinit();
     f.fake = fake_upstream.FakeUpstream.init(testing.allocator);
     f.fake.availability.backoff = .{ .initial_ns = 1, .max_ns = 1 };
-    f.remote.config.upstream = f.fake.interface();
+    var evicting = EvictingUpstream{ .inner = f.fake.interface(), .target = f.sub, .missing_answers = 1 };
+    f.remote.config.upstream = evicting.interface();
 
     try testing.expectError(error.MissingInputs, f.run());
     var named: std.ArrayListUnmanaged(cas.Digest) = .empty;
@@ -1429,8 +1587,10 @@ test "a directory missing locally and upstream fails with MISSING for it" {
     try testing.expectEqual(@as(usize, 2), named.items.len);
     try testing.expect(named.items[0].eql(f.sub) or named.items[1].eql(f.sub));
     try testing.expect(named.items[0].eql(f.sub2) or named.items[1].eql(f.sub2));
-    try testing.expectEqual(@as(u32, 0), f.fake.callCount(.execute));
-    try testing.expectEqual(@as(usize, 0), f.remote.memoCount(testing.io));
+    try testing.expectEqual(@as(u32, 1), evicting.executes);
+    // Only the root, from the first attempt (its subtree was trusted); the
+    // retry's walk was incomplete and memoised nothing.
+    try testing.expectEqual(@as(usize, 1), f.remote.memoCount(testing.io));
 }
 
 test "the upload memo skips known subtrees until it expires" {
@@ -1467,7 +1627,7 @@ test "the upload memo skips known subtrees until it expires" {
     try testing.expectEqual(@as(u64, 6 + 2 + 2), stats.blobs_uploaded);
 }
 
-test "an Action only the upstream has is checked, not uploaded" {
+test "an Action only the upstream has is executed without checking or uploading it" {
     var f: Fixture = undefined;
     try f.init(.{});
     defer f.deinit();
@@ -1480,11 +1640,32 @@ test "an Action only the upstream has is checked, not uploaded" {
     f.action = other;
     try f.scriptSuccess(0);
     const before = f.remote.snapshotStats(testing.io);
+    const calls_before = f.fake.callCount(.find_missing_blobs);
     testing.allocator.free(try f.run());
     const after = f.remote.snapshotStats(testing.io);
-    try testing.expectEqual(before.blobs_checked + 1, after.blobs_checked);
+    try testing.expectEqual(before.blobs_checked, after.blobs_checked);
     try testing.expectEqual(before.blobs_uploaded, after.blobs_uploaded);
-    try testing.expectEqual(before.find_missing_skipped, after.find_missing_skipped);
+    try testing.expectEqual(before.find_missing_skipped + 1, after.find_missing_skipped);
+    try testing.expectEqual(calls_before, f.fake.callCount(.find_missing_blobs));
+}
+
+test "an upstream-only Action the upstream lost is checked on the retry and reported missing" {
+    var f: Fixture = undefined;
+    try f.init(.{ .action_upstream_only = true });
+    defer f.deinit();
+    // Execute answers MISSING for the Action itself, which FindMissingBlobs
+    // then also reports missing; the local CAS never had it.
+    var evicting = EvictingUpstream{ .inner = f.fake.interface(), .target = f.action, .missing_answers = 1 };
+    f.remote.config.upstream = evicting.interface();
+
+    try testing.expectError(error.MissingInputs, f.run());
+    try testing.expectEqual(@as(u32, 1), evicting.executes);
+    try testing.expectEqual(@as(u64, 1), f.remote.snapshotStats(testing.io).missing_input_retries);
+    var named: std.ArrayListUnmanaged(cas.Digest) = .empty;
+    defer named.deinit(testing.allocator);
+    try missingDigests(testing.allocator, f.status.details_bin, &named);
+    try testing.expectEqual(@as(usize, 1), named.items.len);
+    try testing.expect(named.items[0].eql(f.action));
 }
 
 /// Delegates to a FakeUpstream, except that Execute answers the first
@@ -1950,6 +2131,37 @@ test "cancellation reaches the upstream while uploading and while running" {
     thread.join();
     try testing.expectError(error.ExecutionCancelled, result);
     try testing.expectEqual(@as(u32, 0), f.fake.inFlight(.execute));
+}
+
+test "the stats split each execution's time into inputs, Execute and recording" {
+    var f: Fixture = undefined;
+    try f.init(.{});
+    defer f.deinit();
+    const queued = try fake_upstream.pendingOperation(testing.allocator, "upstream/op-1");
+    defer testing.allocator.free(queued);
+    const done = try doneWithResult(0);
+    defer testing.allocator.free(done);
+    try f.fake.scriptExecute(testing.io, .{ .operations = &.{ queued, done }, .pause_after = 1 });
+    f.fake.holdOperations(true);
+    f.fake.setBlocked(.find_missing_blobs, true);
+
+    var result: anyerror![]u8 = error.Unset;
+    var thread = try std.Thread.spawn(.{}, Fixture.runThread, .{ &f, &result });
+    try f.fake.waitForInFlight(testing.io, .find_missing_blobs, 1);
+    _ = f.now.fetchAdd(300, .acq_rel);
+    f.fake.setBlocked(.find_missing_blobs, false);
+    try f.fake.waitForInFlight(testing.io, .execute, 1);
+    _ = f.now.fetchAdd(500, .acq_rel);
+    f.fake.holdOperations(false);
+    thread.join();
+    const operation = try result;
+    defer testing.allocator.free(operation);
+
+    const stats = f.remote.snapshotStats(testing.io);
+    try testing.expectEqual(@as(u64, 300), stats.inputs_ns);
+    try testing.expectEqual(@as(u64, 500), stats.execute_ns);
+    try testing.expectEqual(@as(u64, 0), stats.record_ns);
+    try testing.expectEqual(@as(u64, 1), stats.local_ac_writes);
 }
 
 test "rewriting the operation name keeps every other byte" {

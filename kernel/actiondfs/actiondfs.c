@@ -62,6 +62,8 @@
 #define ACTIONDFS_BLOB_PATH_CACHE_BITS 14
 #define ACTIONDFS_BLOB_PATH_CACHE_MAX 16384
 #define ACTIONDFS_PROC_STATS "actiondfs_stats"
+/* Written by actiond after evicting CAS blobs; per filesystem type. */
+#define ACTIONDFS_PROC_RECLAIM ACTIONDFS_FS_NAME "_reclaim"
 #define ACTIONDFS_HASH_LEN 32
 #define ACTIONDFS_HASH_HEX_LEN 64
 #define ACTIONDFS_UNKNOWN_SIZE (~(u64)0)
@@ -1984,6 +1986,22 @@ static void actiondfs_insert_blob_path_cache(struct actiondfs_sb_info *sbi,
 	mutex_unlock(&actiondfs_blob_path_cache_lock);
 }
 
+/*
+ * actiond evicts CAS blobs by unlinking them. The unlink unhashes the
+ * blob's dentry, but a reference held in the path cache keeps its inode,
+ * and so its disk space, alive. Such an entry is never served (the
+ * lookup below finds the current file, if any), and
+ * actiondfs_reclaim_blob_path_cache releases them all when actiond writes
+ * to /proc/<fstype>_reclaim after an eviction batch. Files already open
+ * through actiondfs keep their own reference and stay readable.
+ */
+static bool actiondfs_blob_dentry_stale(struct dentry *dentry)
+{
+	struct inode *inode = d_inode(dentry);
+
+	return d_unhashed(dentry) || !inode || inode->i_nlink == 0;
+}
+
 static struct dentry *actiondfs_get_cached_blob_dentry(
 	struct actiondfs_sb_info *sbi, const u8 *hash)
 {
@@ -1995,10 +2013,15 @@ static struct dentry *actiondfs_get_cached_blob_dentry(
 	if (entry && lockref_get_not_dead(&entry->dentry->d_lockref)) {
 		dentry = entry->dentry;
 		rcu_read_unlock();
-		actiondfs_stat_inc(ACTIONDFS_STAT_BLOB_PATH_CACHE_HITS);
-		return dentry;
+		if (!actiondfs_blob_dentry_stale(dentry)) {
+			actiondfs_stat_inc(ACTIONDFS_STAT_BLOB_PATH_CACHE_HITS);
+			return dentry;
+		}
+		dput(dentry);
+		actiondfs_drop_cached_blob_path(sbi, hash);
+	} else {
+		rcu_read_unlock();
 	}
-	rcu_read_unlock();
 
 	actiondfs_stat_inc(ACTIONDFS_STAT_BLOB_PATH_CACHE_MISSES);
 	dentry = actiondfs_lookup_cas_blob(sbi, hash);
@@ -2022,6 +2045,48 @@ static void actiondfs_drop_cached_blob_path(struct actiondfs_sb_info *sbi,
 	if (entry)
 		actiondfs_release_blob_path_cache_entry(entry);
 }
+
+/* Releases every cached path whose CAS file was unlinked. */
+static size_t actiondfs_reclaim_blob_path_cache(void)
+{
+	struct actiondfs_blob_path_cache_entry *entry;
+	struct actiondfs_blob_path_cache_entry *next;
+	LIST_HEAD(stale);
+	size_t released = 0;
+
+	mutex_lock(&actiondfs_blob_path_cache_lock);
+	list_for_each_entry_safe(entry, next, &actiondfs_blob_path_cache_list,
+				 list) {
+		if (!actiondfs_blob_dentry_stale(entry->dentry))
+			continue;
+		hash_del_rcu(&entry->hnode);
+		list_move(&entry->list, &stale);
+		actiondfs_blob_path_cache_count--;
+	}
+	mutex_unlock(&actiondfs_blob_path_cache_lock);
+
+	list_for_each_entry_safe(entry, next, &stale, list) {
+		list_del(&entry->list);
+		actiondfs_release_blob_path_cache_entry(entry);
+		released++;
+	}
+	return released;
+}
+
+static ssize_t actiondfs_reclaim_write(struct file *file,
+				       const char __user *buffer,
+				       size_t count, loff_t *pos)
+{
+	size_t released = actiondfs_reclaim_blob_path_cache();
+
+	actiondfs_stat_add(ACTIONDFS_STAT_BLOB_PATH_CACHE_EVICTIONS,
+			   (u64)released);
+	return count;
+}
+
+static const struct proc_ops actiondfs_reclaim_proc_ops = {
+	.proc_write = actiondfs_reclaim_write,
+};
 
 static struct actiondfs_cached_dir *
 actiondfs_find_cached_dir(struct actiondfs_sb_info *sbi,
@@ -3558,9 +3623,15 @@ static int __init actiondfs_init(void)
 	err = register_filesystem(&actiondfs_fs_type);
 	if (err)
 		return err;
+	if (!proc_create(ACTIONDFS_PROC_RECLAIM, 0200, NULL,
+			 &actiondfs_reclaim_proc_ops)) {
+		unregister_filesystem(&actiondfs_fs_type);
+		return -ENOMEM;
+	}
 #if ACTIONDFS_ENABLE_STATS
 	if (!proc_create_single(ACTIONDFS_PROC_STATS, 0444, NULL,
 				actiondfs_stats_show)) {
+		remove_proc_entry(ACTIONDFS_PROC_RECLAIM, NULL);
 		unregister_filesystem(&actiondfs_fs_type);
 		return -ENOMEM;
 	}
@@ -3573,6 +3644,7 @@ static void __exit actiondfs_exit(void)
 #if ACTIONDFS_ENABLE_STATS
 	remove_proc_entry(ACTIONDFS_PROC_STATS, NULL);
 #endif
+	remove_proc_entry(ACTIONDFS_PROC_RECLAIM, NULL);
 	unregister_filesystem(&actiondfs_fs_type);
 	actiondfs_destroy_blob_path_cache();
 	actiondfs_destroy_dir_cache();

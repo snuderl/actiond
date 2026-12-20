@@ -26,9 +26,35 @@ pub fn main(init: std.process.Init) !void {
         return actiond.linux_vm_host.serve(io, std.heap.smp_allocator, options, embedded_qemu);
     }
 
-    var stdout_buffer: [256]u8 = undefined;
-    var stdout_writer = Io.File.stdout().writer(io, &stdout_buffer);
+    var stdout_buffer: [4096]u8 = undefined;
+    var stdout_writer = Io.File.stdout().writerStreaming(io, &stdout_buffer);
     const stdout = &stdout_writer.interface;
+
+    if (args.len > 1 and (std.mem.eql(u8, args[1], "service") or std.mem.eql(u8, args[1], "stats"))) {
+        const env: actiond.service.Env = .{
+            .io = io,
+            .arena = arena,
+            .home = init.environ_map.get("HOME") orelse "/",
+            .cwd = try std.process.currentPathAlloc(io, arena),
+            .out = stdout,
+        };
+        var code: u8 = 0;
+        if (std.mem.eql(u8, args[1], "service")) {
+            // Prints that launchd is macOS-only.
+            code = try actiond.service.run(env, args[2..]);
+        } else if (actiond.cli_stats.parseArgs(args[2..])) |parsed| {
+            actiond.cli_stats.run(io, arena, parsed, actiond.service.default_listen, stdout) catch {
+                code = 1;
+            };
+        } else |err| {
+            try stdout.print("stats: {s}\nusage:\n{s}", .{ @errorName(err), actiond.cli_stats.usage });
+            code = 2;
+        }
+        try stdout.flush();
+        if (code != 0) std.process.exit(code);
+        return;
+    }
+
     try stdout.print(
         \\linux-actiond zig={s} bazel={s}
         \\usage:

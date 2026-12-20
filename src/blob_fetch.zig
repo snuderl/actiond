@@ -233,22 +233,24 @@ pub const Fetcher = struct {
         return isLocalIn(io, self.allocator, self.store, self.index, digest);
     }
 
-    /// Eviction hook: forgets that `digest` is local. A future CAS eviction
-    /// must call this (and `input_prefetch.Memo.invalidateAll`) after removing
-    /// the blob, and must pin blobs that in-flight fetches or invocations
-    /// reference.
+    /// Forgets that `digest` is local. CAS eviction removes evicted blobs
+    /// from the presence index itself (`cas_eviction.Evictor`), and the
+    /// index confirms every hit with the eviction tracker, so this is only
+    /// needed for blobs removed behind the tracker's back.
     pub fn forget(self: *Fetcher, io: std.Io, digest: cas.Digest) void {
         if (self.index) |index| index.remove(io, digest);
     }
 
     /// Makes each of `digests` local if the upstream has it and sets
     /// `results[i]` accordingly. Digests already local are not fetched.
-    /// Returns `error.ExecutionCancelled` when `origin.cancellation` is set
-    /// while waiting; fetches other requests also wait for keep going.
+    /// Without an `origin` nothing is fetched: digests not local are
+    /// `.not_found`. Returns `error.ExecutionCancelled` when
+    /// `origin.cancellation` is set while waiting; fetches other requests
+    /// also wait for keep going.
     pub fn fetch(
         self: *Fetcher,
         io: std.Io,
-        origin: Origin,
+        maybe_origin: ?Origin,
         digests: []const cas.Digest,
         results: []Result,
     ) error{ ExecutionCancelled, OutOfMemory }!void {
@@ -266,6 +268,10 @@ pub const Fetcher = struct {
             }
         }
         if (pending.items.len == 0) return;
+        const origin = maybe_origin orelse {
+            for (pending.items) |slot| results[slot] = .not_found;
+            return;
+        };
         if (origin.cancelled()) return error.ExecutionCancelled;
 
         var waits: std.ArrayListUnmanaged(Wait) = .empty;
@@ -295,7 +301,7 @@ pub const Fetcher = struct {
     }
 
     /// `fetch` for one digest.
-    pub fn fetchOne(self: *Fetcher, io: std.Io, origin: Origin, digest: cas.Digest) error{ ExecutionCancelled, OutOfMemory }!Result {
+    pub fn fetchOne(self: *Fetcher, io: std.Io, origin: ?Origin, digest: cas.Digest) error{ ExecutionCancelled, OutOfMemory }!Result {
         var result: [1]Result = undefined;
         try self.fetch(io, origin, &.{digest}, &result);
         return result[0];

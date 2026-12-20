@@ -50,6 +50,13 @@ You can also download the binary from the
 
 `--root` stores the VM state, including the guest-owned CAS and ActionCache.
 Reusing the same root keeps the local cache warm across worker restarts.
+Only one daemon can use a root at a time: `serve-vm` holds an exclusive lock on
+`<root>/actiond.lock` while it runs. A second daemon on the same root fails
+with `--root ... is in use by another actiond (pid N)`, whatever its port. The
+kernel drops the lock when the process exits, even after `kill -9`.
+
+To run the worker in the background for every Bazel workspace on the machine,
+see [Using actiond As A Shared Daemon](#using-actiond-as-a-shared-daemon).
 
 ### VM Options
 
@@ -64,6 +71,8 @@ flags accept `on`/`true`/`1` and `off`/`false`/`0`.
 | `--cpus` | `2` | Guest vCPUs, which bounds how many actions run in parallel. |
 | `--cas-image` | under `--root` | Path of the guest-owned ext4 CAS image. |
 | `--cas-image-size-mib` | `32768` | Size of a newly created CAS image. |
+| `--cas-max-size` | `80%` | Cap on what the CAS and ActionCache may hold, as a percentage of the CAS image (`80%`) or a size (`20G`, `512M`; `K`, `M`, `G`, `T` are powers of 1024). Past it the guest evicts least recently used entries down to 90 % of the cap. See [CAS Eviction](#cas-eviction). |
+| `--cas-min-age-s` | `10800` | Entries used more recently than this are not evicted unless the disk is critically full. The default matches Bazel's `--experimental_remote_cache_ttl`. |
 | `--kernel` | embedded | Override the guest kernel image. |
 | `--initramfs` | embedded | Override the guest initramfs, for example one built from a local `//vm:initramfs_aarch64`. |
 | `--runtime-image` | embedded | Override the runtime SquashFS, for example one built from a local `//runtimes:runtimes_squashfs_aarch64`. |
@@ -141,6 +150,157 @@ Your Bazel workspace still needs toolchains and platforms that can run in Linux.
 `actiond` executes the actions Bazel sends it; it does not turn a macOS toolchain
 into a Linux toolchain automatically.
 
+## Using actiond As A Shared Daemon
+
+On macOS, `darwin-actiond service` runs `serve-vm` as a per-user launchd agent:
+one daemon, one cache, shared by every Bazel server (every worktree) on the
+machine. It starts at login and launchd restarts it if it crashes.
+
+### Install
+
+```bash
+darwin-actiond service install \
+  --memory-mib=24576 --cpus=12 --default-libc=glibc2.35
+```
+
+Every flag after `install` is a `serve-vm` flag (see [VM Options](#vm-options)).
+`install`:
+
+1. Copies the binary you ran to `~/Library/Application Support/actiond/darwin-actiond`.
+   The binary is self-contained (kernel, initramfs and runtime image are
+   embedded and unpacked under `--root` on start) and carries its own
+   signature, so the copy runs as is.
+2. Writes `~/Library/LaunchAgents/dev.actiond.plist`. It runs `serve-vm` with
+   your flags, relative paths made absolute and `--root` defaulting to
+   `~/Library/Caches/actiond/vm`. launchd starts it at login (`RunAtLoad`),
+   restarts it only after an unclean exit (`KeepAlive` / `SuccessfulExit` false),
+   gives it 120 s to flush on stop (`ExitTimeOut`; launchd's default is 20 s),
+   and appends its output to `~/Library/Logs/actiond/dev.actiond.log`.
+3. Loads it into `gui/<uid>` and waits until it answers on `--listen`. The
+   first start also creates the CAS image.
+
+Running `install` again replaces the flags and the binary and restarts the
+daemon. The flags are the whole configuration; there is no config file.
+
+The flags are stored in the plist in plain text. Never put credentials there:
+actiond needs none. With `--upstream`, Bazel's own auth headers (for example
+`--remote_header=x-buildbuddy-api-key=...` in your `~/.bazelrc`) are forwarded
+per request and never stored by the daemon.
+
+`--label`, `--install-dir`, `--log` and `--launch-agents-dir`, given before the
+`serve-vm` flags and to every other `service` command, override the defaults
+(`dev.actiond` and the paths above), for example to run a second test daemon
+next to the real one.
+
+### Point Bazel at it
+
+Use the `actiond` config from [Point Bazel At actiond](#point-bazel-at-actiond)
+and add these so builds ride through a daemon restart or upgrade instead of
+failing:
+
+```bazelrc
+build:actiond --remote_retries=10
+build:actiond --remote_retry_max_delay=2s
+build:actiond --experimental_remote_cache_eviction_retries=5
+```
+
+`stop` flushes the guest CAS before the daemon exits, so the cache survives a
+restart. A restart takes a few seconds; Bazel's retries cover it (the e2e
+scenario 8 restarts the daemon mid-build with these flags).
+
+### Check it
+
+```bash
+darwin-actiond service status
+```
+
+It prints whether the agent is loaded and running, its pid, the listen address
+and whether it answers `GetCapabilities`, the upstream, the execution mode, the
+root, the uptime, and the binary, plist and log paths. It exits 0 only when the
+daemon is running and answering, 3 when it is not installed.
+
+### What did my build do?
+
+```bash
+darwin-actiond stats --last          # the most recently finished Bazel invocation
+darwin-actiond stats --list          # recent invocations: start time and totals
+darwin-actiond stats --invocation=<id> --json
+```
+
+For one invocation (Bazel's `--invocation_id`), `stats` shows how many actions
+ran locally or remotely, came from a cache, were merged with an identical running
+action or spilled to the upstream, the fallbacks by reason, ActionCache hits
+(local and upstream) and misses, and the bytes Bazel uploaded and downloaded
+and the daemon fetched from or uploaded to the upstream. `--listen` defaults to
+the installed daemon's. The daemon keeps the last 128 invocations in memory; a
+restart forgets them.
+
+### Stop, start, upgrade, uninstall
+
+```bash
+darwin-actiond service stop       # SIGTERM, waits for the flush and exit; stays stopped until start or next login
+darwin-actiond service start
+darwin-actiond service restart
+bazel-bin/cmd/darwin-actiond/darwin-actiond service upgrade   # install this binary, keep the flags, restart
+darwin-actiond service uninstall  # stop and remove the plist
+```
+
+`uninstall` leaves the binary, the root (cache) and the log in place. Delete
+`~/Library/Caches/actiond/vm` yourself to drop the cache.
+
+`service` is macOS only for now; `linux-actiond service` says so.
+
+## CAS Eviction
+
+The guest keeps the CAS and ActionCache under a size cap (`--cas-max-size`,
+80 % of the CAS image by default), so the image never fills up. When what it
+holds passes the cap, it removes the least recently used blobs and ActionCache
+entries in one batch, down to 90 % of the cap, and logs one
+`cas eviction: ... batch freed ...` line per batch. Last use is tracked in memory: reads,
+`FindMissingBlobs` answers, uploads, outputs and cache hits all count. It is
+written back to the files' access times every 15 minutes and when the VM
+stops, so the order survives a restart approximately.
+
+Nothing in use is evicted. A batch never removes:
+
+- anything used within `--cas-min-age-s` (3 hours by default), unless the disk
+  is critically full: a write failed for lack of space, or less than 2 % of the
+  image (at most 1 GiB) is free;
+- a blob being uploaded, fetched from `--upstream`, or stored as an action
+  output;
+- the Action, Command and whole input tree of an execution that is queued,
+  running locally (including its actiondfs mount and persistent-worker files),
+  or uploading inputs for a remote execution. Executions sharing the daemon
+  across Bazel servers each hold their own.
+
+What Bazel can rely on:
+
+- `FindMissingBlobs` is truthful, and a blob it reports present, or that Bazel
+  uploaded, stays for at least `--cas-min-age-s`. That is the assumption
+  Bazel's `--experimental_remote_cache_ttl` (also 3 hours) makes about outputs
+  it did not download with `--remote_download_minimal` or `toplevel`.
+- A cached result (`GetActionResult`, or a cache hit in `Execute`) is returned
+  only while every blob it names is present: locally, or on the upstream for a
+  result that came from there. Otherwise it is a miss, the entry is dropped,
+  and Bazel runs the action again.
+- An `Execute` whose inputs were evicted since Bazel checked fails with
+  `FAILED_PRECONDITION` and `MISSING` violations, so Bazel uploads them again
+  and retries.
+- When the disk is critically full the minimum age no longer applies. A blob
+  Bazel was told about can then disappear mid-build; Bazel reports a lost input
+  and, with `--experimental_remote_cache_eviction_retries` (5 by default since
+  Bazel 8), retries the build, which re-runs the actions whose outputs were
+  lost. Keep `--cas-max-size` well below the image size so this stays rare.
+- A write that finds the disk full evicts and retries. If everything left is
+  in use, the request fails with `RESOURCE_EXHAUSTED` and says so; raise
+  `--cas-image-size-mib` (for a new image) or lower the build's footprint.
+
+The counters (`cas_eviction_bytes_used`, `cas_eviction_bytes_cap`,
+`cas_eviction_evicted_blobs`, `cas_eviction_evicted_bytes`,
+`cas_eviction_pins_held`, `cas_eviction_action_results_dropped_missing`,
+`cas_eviction_last_batch_ms` and others) are part of the guest stats written
+to `--actiondfs-stats-path`.
+
 ## Runtime Selection
 
 The embedded runtime image currently includes:
@@ -192,6 +352,23 @@ Most users should use releases. Source builds are mainly for development:
 bazel build --config=remote -c opt //cmd/darwin-actiond
 bazel build --config=remote -c opt //cmd/linux-actiond:linux-actiond_linux_arm64
 bazel build --config=remote -c opt //cmd/linux-actiond:linux-actiond_linux_x86_64
+```
+
+The Virtualization framework only runs a VM for a binary signed with the
+`com.apple.security.virtualization` entitlement. The Bazel build does that
+itself: `//cmd/darwin-actiond` is ad-hoc signed with `rcodesign` and the
+entitlement embedded, no Apple developer account needed. Check it with
+`codesign -dv --entitlements - bazel-bin/cmd/darwin-actiond/darwin-actiond`.
+
+To install a source build as the shared daemon, run it from `bazel-bin`; it
+copies itself to a stable location (see
+[Using actiond As A Shared Daemon](#using-actiond-as-a-shared-daemon)):
+
+```bash
+bazel build --config=remote -c opt //cmd/darwin-actiond
+bazel-bin/cmd/darwin-actiond/darwin-actiond service install --memory-mib=8192 --cpus=6
+# later, after pulling and rebuilding:
+bazel-bin/cmd/darwin-actiond/darwin-actiond service upgrade
 ```
 
 Normal contributor checks:

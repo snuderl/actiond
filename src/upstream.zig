@@ -118,6 +118,9 @@ pub const Upstream = struct {
     /// Owned by the implementation; null disables the Execute-path skip
     /// (see `RecentMisses`).
     recent_misses: ?*RecentMisses = null,
+    /// Null disables remembering FindMissingBlobs answers (see
+    /// `BlobPresence`).
+    blob_presence: ?*BlobPresence = null,
     /// Owned by the implementation; when set, the upstream counts as offline
     /// for `isOnline` (routing, fallbacks) until it is true. Calls are still
     /// sent to the implementation, which refuses them itself.
@@ -289,6 +292,83 @@ pub const RecentMisses = struct {
         return std.mem.readInt(u64, digest.hash[0..8], .little) % slot_count;
     }
 };
+
+/// What the upstream recently answered about individual blobs. The union
+/// FindMissingBlobs asks the upstream about every blob Bazel's own check
+/// does not find locally; an Execute that forwards the action a moment later
+/// would otherwise ask the upstream about the same input blobs again, one
+/// round trip per action. A remembered answer replaces that question: a blob
+/// remembered as missing is uploaded without asking, one remembered as
+/// present is not checked. A stale "present" (evicted since) makes the
+/// upstream fail Execute with MISSING, and the retry checks every input
+/// again; a stale "missing" costs a redundant upload. Answers are keyed by
+/// instance name and digest, direct-mapped: a newer answer replaces an older
+/// one in the same slot, which only means asking again.
+pub const BlobPresence = struct {
+    pub const ttl_ns: i96 = 10 * std.time.ns_per_min;
+    pub const Answer = enum { unknown, present, missing };
+    const slot_count = 1 << 14;
+    const Slot = struct {
+        digest: cas.Digest = .{ .hash = @splat(0), .size_bytes = 0 },
+        instance: u64 = 0,
+        /// `std.Io.Clock.awake` nanoseconds; null when empty.
+        at_ns: ?i96 = null,
+        missing: bool = false,
+    };
+
+    mutex: std.Io.Mutex = .init,
+    slots: [slot_count]Slot = @splat(.{}),
+
+    pub fn record(self: *BlobPresence, io: std.Io, instance_name: []const u8, digest: cas.Digest, missing: bool) void {
+        self.recordAt(io, instance_name, digest, missing, std.Io.Clock.awake.now(io).nanoseconds);
+    }
+
+    pub fn lookup(self: *BlobPresence, io: std.Io, instance_name: []const u8, digest: cas.Digest) Answer {
+        return self.lookupAt(io, instance_name, digest, std.Io.Clock.awake.now(io).nanoseconds);
+    }
+
+    fn recordAt(self: *BlobPresence, io: std.Io, instance_name: []const u8, digest: cas.Digest, missing: bool, now_ns: i96) void {
+        const instance = std.hash.Wyhash.hash(0, instance_name);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.slots[slotIndex(digest, instance)] = .{ .digest = digest, .instance = instance, .at_ns = now_ns, .missing = missing };
+    }
+
+    fn lookupAt(self: *BlobPresence, io: std.Io, instance_name: []const u8, digest: cas.Digest, now_ns: i96) Answer {
+        const instance = std.hash.Wyhash.hash(0, instance_name);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const slot = &self.slots[slotIndex(digest, instance)];
+        const at_ns = slot.at_ns orelse return .unknown;
+        if (slot.instance != instance or !slot.digest.eql(digest)) return .unknown;
+        if (now_ns - at_ns > ttl_ns) return .unknown;
+        return if (slot.missing) .missing else .present;
+    }
+
+    fn slotIndex(digest: cas.Digest, instance: u64) usize {
+        return @intCast((std.mem.readInt(u64, digest.hash[0..8], .little) ^ instance) % slot_count);
+    }
+};
+
+test "BlobPresence answers from the latest record within the TTL" {
+    const io = std.testing.io;
+    const presence = try std.testing.allocator.create(BlobPresence);
+    defer std.testing.allocator.destroy(presence);
+    presence.* = .{};
+    const a = cas.Digest.fromBytes("a");
+    const b = cas.Digest.fromBytes("b");
+
+    try std.testing.expectEqual(BlobPresence.Answer.unknown, presence.lookupAt(io, "", a, 0));
+    presence.recordAt(io, "", a, true, 100);
+    try std.testing.expectEqual(BlobPresence.Answer.missing, presence.lookupAt(io, "", a, 100 + BlobPresence.ttl_ns));
+    try std.testing.expectEqual(BlobPresence.Answer.unknown, presence.lookupAt(io, "", a, 101 + BlobPresence.ttl_ns));
+    try std.testing.expectEqual(BlobPresence.Answer.unknown, presence.lookupAt(io, "", b, 100));
+    // Another instance name is another namespace.
+    try std.testing.expectEqual(BlobPresence.Answer.unknown, presence.lookupAt(io, "other", a, 100));
+    // An upload (or a later answer) replaces the earlier one.
+    presence.recordAt(io, "", a, false, 200);
+    try std.testing.expectEqual(BlobPresence.Answer.present, presence.lookupAt(io, "", a, 200));
+}
 
 /// Reachability of the upstream. Lock-free and cheap to read. After a
 /// transport failure the upstream is offline for an exponentially growing

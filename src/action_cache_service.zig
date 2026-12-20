@@ -29,7 +29,28 @@ pub fn getActionResult(
     request: reapi.GetActionResultRequest,
 ) !action_cache.Entry {
     const action_digest = try cas.Digest.fromReapi(request.action_digest orelse return error.MissingActionDigest);
-    return try store.get(io, allocator, action_digest);
+    return (try store.lookup(io, allocator, action_digest, null)) orelse error.FileNotFound;
+}
+
+/// An `action_cache.Store.RemoteCheck` that asks `origin`'s upstream.
+fn remoteCheck(origin: *const blob_fetch.Origin) action_cache.Store.RemoteCheck {
+    return .{ .ctx = origin, .find_missing = findMissingUpstream };
+}
+
+fn findMissingUpstream(
+    ctx: *const anyopaque,
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    digests: []const cas.Digest,
+    missing_out: []bool,
+) anyerror!void {
+    const origin: *const blob_fetch.Origin = @ptrCast(@alignCast(ctx));
+    const hashes = try allocator.alloc([64]u8, digests.len);
+    defer allocator.free(hashes);
+    const values = try allocator.alloc(reapi.Digest, digests.len);
+    defer allocator.free(values);
+    for (digests, hashes, values) |digest, *hash, *value| value.* = digest.toReapi(hash);
+    try origin.upstream.findMissingBlobs(io, allocator, origin.callOptions(), values, missing_out);
 }
 
 /// `getActionResult` over the union of the local store and `origin`'s
@@ -59,6 +80,11 @@ pub const LookupCaller = enum { get_action_result, execute };
 /// upstream ActionCache is never written. An offline or failing upstream,
 /// or bytes that do not decode, count as a miss. Returns null on a miss;
 /// the caller frees the entry.
+///
+/// A local entry is served only while the blobs it names are present
+/// (`action_cache.Store.lookup`); the ones not in the local CAS are checked
+/// against the upstream, since upstream hits recorded locally name blobs
+/// only the upstream holds.
 pub fn lookupUnion(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -68,12 +94,8 @@ pub fn lookupUnion(
     caller: LookupCaller,
 ) !?action_cache.Entry {
     if (store) |local| {
-        if (local.get(io, allocator, action_digest)) |entry| {
-            return entry;
-        } else |err| switch (err) {
-            error.FileNotFound => {},
-            else => return err,
-        }
+        const remote = if (origin) |*source| remoteCheck(source) else null;
+        if (try local.lookup(io, allocator, action_digest, remote)) |entry| return entry;
     }
 
     const source = origin orelse return null;
@@ -116,7 +138,7 @@ pub fn lookupUnion(
             std.log.warn("upstream ActionResult {s}/{d} not stored locally: {s}", .{ &hash, action_digest.size_bytes, @errorName(err) });
         };
     }
-    return .{ .bytes = raw, .result = result };
+    return .{ .bytes = raw, .result = result, .source = .upstream };
 }
 
 test "updateActionResult writes a result that getActionResult reads" {
@@ -185,6 +207,7 @@ test "lookupUnion serves upstream hits with their raw bytes and records them loc
     defer entry.deinit(allocator);
     try std.testing.expectEqualSlices(u8, raw, entry.bytes);
     try std.testing.expectEqualStrings("out/file", entry.result.output_files[0].path);
+    try std.testing.expectEqual(action_cache.Entry.Source.upstream, entry.source);
     try std.testing.expectEqual(@as(u32, 1), fake.callCount(.get_action_result));
 
     // Stored locally byte for byte; the next lookup does not reach upstream.
@@ -194,7 +217,48 @@ test "lookupUnion serves upstream hits with their raw bytes and records them loc
     var again = (try lookupUnion(io, allocator, store, origin, action_digest, .get_action_result)).?;
     defer again.deinit(allocator);
     try std.testing.expectEqualSlices(u8, raw, again.bytes);
+    try std.testing.expectEqual(action_cache.Entry.Source.local, again.source);
     try std.testing.expectEqual(@as(u32, 1), fake.callCount(.get_action_result));
+}
+
+test "lookupUnion serves a recorded upstream hit only while the upstream still holds its outputs" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const blobs = cas.Store.init(tmp.dir);
+    try blobs.ensureLayout(io);
+    var store = action_cache.Store.init(tmp.dir);
+    store.blobs = blobs;
+    store.may_reference_upstream = true;
+    var fake = fake_upstream.FakeUpstream.init(allocator);
+    defer fake.deinit();
+    var up = fake.interface();
+    const ctx = grpc_call.RequestContext{};
+    const origin = blob_fetch.Origin{ .upstream = &up, .ctx = &ctx };
+
+    var output_hash: [64]u8 = undefined;
+    const output_value = try fake.putBlob(io, "output only the upstream holds", &output_hash);
+    const output = try cas.Digest.fromReapi(output_value);
+    const action_digest = cas.Digest.fromBytes("upstream action with an upstream output");
+    const raw = try rawActionResultForTest(allocator, 0, output);
+    defer allocator.free(raw);
+    var hash: [64]u8 = undefined;
+    try fake.putActionResult(io, action_digest.toReapi(&hash), raw);
+
+    var first = (try lookupUnion(io, allocator, store, origin, action_digest, .get_action_result)).?;
+    first.deinit(allocator);
+    try std.testing.expectEqual(@as(u32, 1), fake.callCount(.get_action_result));
+    // Served from the local record after asking the upstream about the output.
+    var second = (try lookupUnion(io, allocator, store, origin, action_digest, .get_action_result)).?;
+    second.deinit(allocator);
+    try std.testing.expectEqual(@as(u32, 1), fake.callCount(.get_action_result));
+    try std.testing.expectEqual(@as(u32, 1), fake.callCount(.find_missing_blobs));
+
+    // Without an upstream to ask, the local record is a miss but is kept.
+    try std.testing.expect((try lookupUnion(io, allocator, store, null, action_digest, .get_action_result)) == null);
+    var kept = try store.get(io, allocator, action_digest);
+    kept.deinit(allocator);
 }
 
 test "an Execute lookup right after a GetActionResult miss does not ask the upstream again" {

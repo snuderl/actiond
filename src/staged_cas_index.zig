@@ -1,6 +1,12 @@
 const std = @import("std");
 const cas = @import("cas.zig");
+const cas_eviction = @import("cas_eviction.zig");
 
+/// Digests known to be in the local CAS. With `tracker` set (eviction on),
+/// a positive answer is also confirmed against the tracker, which knows
+/// exactly which blobs exist once its startup scan finished, so an entry
+/// added after its blob was evicted (a check-then-add race) cannot claim a
+/// blob that is gone.
 pub const Index = struct {
     const shard_count = 256;
 
@@ -20,6 +26,7 @@ pub const Index = struct {
     };
 
     shards: [shard_count]Shard = [_]Shard{.{}} ** shard_count,
+    tracker: ?*cas_eviction.Tracker = null,
 
     pub fn deinit(self: *Index, io: std.Io, allocator: std.mem.Allocator) void {
         _ = io;
@@ -49,11 +56,18 @@ pub const Index = struct {
     }
 
     pub fn contains(self: *Index, io: std.Io, digest: cas.Digest) bool {
-        _ = io;
-        const shard = self.shardFor(digest);
-        shard.lock();
-        defer shard.unlock();
-        return shard.digests.contains(digest);
+        const listed = listed: {
+            const shard = self.shardFor(digest);
+            shard.lock();
+            defer shard.unlock();
+            break :listed shard.digests.contains(digest);
+        };
+        if (!listed) return false;
+        const tracker = self.tracker orelse return true;
+        // Also records the use (FindMissingBlobs answers count as uses).
+        const present = tracker.presence(io, .blob, digest) orelse return true;
+        if (!present) self.remove(io, digest);
+        return present;
     }
 
     fn shardFor(self: *Index, digest: cas.Digest) *Shard {
