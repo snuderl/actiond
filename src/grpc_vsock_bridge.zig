@@ -1,9 +1,11 @@
 const std = @import("std");
+const unix_socket = @import("unix_socket.zig");
 const vsock = @import("vsock.zig");
 
 pub const Error = error{
     InvalidListenAddress,
     UnsupportedHost,
+    NoListener,
 };
 
 const pump_buffer_len = 64 * 1024;
@@ -18,44 +20,72 @@ pub const PumpStats = struct {
     write_errors: u64 = 0,
 };
 
+/// Where the bridge accepts Bazel's connections: a TCP address, a Unix
+/// socket endpoint (already claimed, see `unix_socket.Endpoint`), or both.
+pub const Listeners = struct {
+    tcp: ?[]const u8 = null,
+    unix: ?*unix_socket.Endpoint = null,
+};
+
 pub fn serve(
     io: std.Io,
-    listen: []const u8,
+    listeners: Listeners,
     machine: anytype,
 ) !void {
     if (comptime @import("builtin").os.tag != .macos and @import("builtin").os.tag != .linux) return error.UnsupportedHost;
+    if (listeners.tcp == null and listeners.unix == null) return error.NoListener;
 
-    const address = try parseListenAddress(listen);
-    var listener = try listenExclusive(io, address);
-    defer listener.deinit(io);
+    var tcp_server: ?std.Io.net.Server = null;
+    defer if (tcp_server) |*server| server.deinit(io);
+    if (listeners.tcp) |listen| tcp_server = try listenExclusive(io, try parseListenAddress(listen));
+    var unix_server: ?std.Io.net.Server = null;
+    defer if (unix_server) |*server| server.deinit(io);
+    if (listeners.unix) |endpoint| unix_server = try endpoint.listen(io);
 
-    var connections: std.Io.Group = .init;
-    defer connections.cancel(io);
-    const ConnectionTask = struct {
-        fn run(task_io: std.Io, task_machine: @TypeOf(machine), client_fd: std.posix.fd_t) void {
-            connectionTask(task_io, task_machine, client_fd);
+    // Both kinds of connection get the same bridge, limits and pump.
+    const Loop = AcceptLoop(@TypeOf(machine));
+    var loops: std.Io.Group = .init;
+    defer loops.cancel(io);
+    if (tcp_server) |*server| {
+        std.log.info("actiond VM raw gRPC bridge listening on {s} -> vsock:{d}", .{ listeners.tcp.?, vsock.grpc_port });
+        try loops.concurrent(io, Loop.run, .{ io, server, machine, true });
+    }
+    if (unix_server) |*server| {
+        std.log.info("actiond VM raw gRPC bridge listening on unix:{s} -> vsock:{d}", .{ listeners.unix.?.path, vsock.grpc_port });
+        try loops.concurrent(io, Loop.run, .{ io, server, machine, false });
+    }
+    try loops.await(io);
+}
+
+fn AcceptLoop(comptime Machine: type) type {
+    return struct {
+        fn run(io: std.Io, listener: *std.Io.net.Server, machine: Machine, tcp: bool) std.Io.Cancelable!void {
+            var connections: std.Io.Group = .init;
+            defer connections.cancel(io);
+            while (true) {
+                var accepted = listener.accept(io) catch |err| {
+                    if (err == error.Canceled) return error.Canceled;
+                    std.log.err("raw gRPC bridge accept failed: {s}", .{@errorName(err)});
+                    sleepMilliseconds(io, 10);
+                    continue;
+                };
+                const client_fd = accepted.socket.handle;
+                if (tcp) setTcpNoDelay(client_fd) catch |err| {
+                    std.log.debug("raw gRPC bridge TCP_NODELAY failed: {s}", .{@errorName(err)});
+                };
+                connections.concurrent(io, connection, .{ io, machine, client_fd }) catch |err| {
+                    accepted.close(io);
+                    std.log.err("raw gRPC bridge connection task failed: {s}", .{@errorName(err)});
+                    sleepMilliseconds(io, 10);
+                    continue;
+                };
+            }
+        }
+
+        fn connection(io: std.Io, machine: Machine, client_fd: std.posix.fd_t) void {
+            connectionTask(io, machine, client_fd);
         }
     };
-
-    std.log.info("actiond VM raw gRPC bridge listening on {s} -> vsock:{d}", .{ listen, vsock.grpc_port });
-    while (true) {
-        var accepted = listener.accept(io) catch |err| {
-            if (err == error.Canceled) return err;
-            std.log.err("raw gRPC bridge accept failed: {s}", .{@errorName(err)});
-            sleepMilliseconds(io, 10);
-            continue;
-        };
-        const client_fd = accepted.socket.handle;
-        setTcpNoDelay(client_fd) catch |err| {
-            std.log.debug("raw gRPC bridge TCP_NODELAY failed: {s}", .{@errorName(err)});
-        };
-        connections.concurrent(io, ConnectionTask.run, .{ io, machine, client_fd }) catch |err| {
-            accepted.close(io);
-            std.log.err("raw gRPC bridge connection task failed: {s}", .{@errorName(err)});
-            sleepMilliseconds(io, 10);
-            continue;
-        };
-    }
 }
 
 fn connectionTask(io: std.Io, machine: anytype, client_fd: std.posix.fd_t) void {

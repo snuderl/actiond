@@ -144,6 +144,26 @@ pub const TcpDialer = struct {
     }
 };
 
+/// Dials a Unix domain socket at `path` (the local daemon's socket).
+pub const UnixDialer = struct {
+    path: []const u8,
+
+    pub fn dialer(self: *UnixDialer) Dialer {
+        return .{ .ctx = self, .dial_fn = dial };
+    }
+
+    fn dial(ctx: *anyopaque, io: Io) anyerror!Io.net.Socket.Handle {
+        const self: *UnixDialer = @ptrCast(@alignCast(ctx));
+        const address = try Io.net.UnixAddress.init(self.path);
+        const stream = try address.connect(io);
+        if (comptime builtin.os.tag != .windows and @hasDecl(std.posix.SO, "NOSIGPIPE")) {
+            const enabled: c_int = 1;
+            std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.NOSIGPIPE, std.mem.asBytes(&enabled)) catch {};
+        }
+        return stream.socket.handle;
+    }
+};
+
 /// Sets TCP_NODELAY and, where available, SO_NOSIGPIPE. Best effort.
 pub fn configureTcpSocket(handle: Io.net.Socket.Handle) void {
     if (builtin.os.tag == .windows) return;

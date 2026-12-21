@@ -98,6 +98,10 @@ const Entry = struct {
     first_seen_ns: i64,
     last_active_ns: i64,
     in_flight: u32 = 0,
+    /// Open client connections that carried a call of this invocation; null
+    /// until one is seen. Bazel closes its connections when a command ends,
+    /// so 0 means the invocation is over.
+    connections: ?u32 = null,
 };
 
 pub const Registry = struct {
@@ -135,6 +139,25 @@ pub const Registry = struct {
         const entry = self.entries.getPtr(truncateId(invocation)) orelse return;
         entry.last_active_ns = self.config.clock.now(io);
         entry.in_flight -|= 1;
+    }
+
+    /// A client connection carried its first call of `invocation`. Calls
+    /// without an id are not tracked.
+    pub fn connectionOpened(self: *Registry, io: std.Io, invocation: []const u8) void {
+        if (invocation.len == 0) return;
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const entry = self.touchLocked(io, invocation) orelse return;
+        entry.connections = (entry.connections orelse 0) + 1;
+    }
+
+    /// A connection `connectionOpened` counted for `invocation` closed.
+    pub fn connectionClosed(self: *Registry, io: std.Io, invocation: []const u8) void {
+        if (invocation.len == 0) return;
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const entry = self.entries.getPtr(truncateId(invocation)) orelse return;
+        if (entry.connections) |*open| open.* -|= 1;
     }
 
     /// Adds `n` to a request counter. Best effort: without memory for a new
@@ -210,7 +233,8 @@ pub const Registry = struct {
 
     /// The admin report: `invocations retained=N max=M`, then one line per
     /// invocation, `invocation <id> age_ms=N idle_ms=N in_flight=N
-    /// <counter>=N ...`, ages relative to now.
+    /// [connections=N] <counter>=N ...`, ages relative to now. `connections`
+    /// is left out until a connection is seen (and by older daemons).
     pub fn appendReport(self: *Registry, io: std.Io, allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8)) !void {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
@@ -227,6 +251,7 @@ pub const Registry = struct {
                 nsToMs(now - value.last_active_ns),
                 value.in_flight,
             });
+            if (value.connections) |open| try out.print(allocator, " connections={d}", .{open});
             inline for (.{ "execution", "requests" }) |group| {
                 const values = @field(value.counters, group);
                 inline for (@typeInfo(@TypeOf(values)).@"struct".fields) |field| {
@@ -332,10 +357,22 @@ pub const Snapshot = struct {
     age_ms: u64 = 0,
     idle_ms: u64 = 0,
     in_flight: u32 = 0,
+    /// Null when the report does not say (an older daemon, or no connection
+    /// seen for the invocation).
+    connections: ?u32 = null,
     counters: Counters = .{},
 
+    /// No call in flight, and either every connection that carried the
+    /// invocation has closed or it has been idle for `idle_after_ms`.
     pub fn finished(self: Snapshot) bool {
-        return self.in_flight == 0 and self.idle_ms >= idle_after_ms;
+        if (self.in_flight != 0) return false;
+        if (self.connections) |open| if (open == 0) return true;
+        return self.idle_ms >= idle_after_ms;
+    }
+
+    /// The bucket of calls that carried no invocation id: not a build.
+    pub fn unattributed(self: Snapshot) bool {
+        return self.id.len == 0;
     }
 };
 
@@ -393,6 +430,7 @@ fn setField(snapshot: *Snapshot, key: []const u8, value: u64) void {
     if (std.mem.eql(u8, key, "age_ms")) snapshot.age_ms = value;
     if (std.mem.eql(u8, key, "idle_ms")) snapshot.idle_ms = value;
     if (std.mem.eql(u8, key, "in_flight")) snapshot.in_flight = @intCast(@min(value, std.math.maxInt(u32)));
+    if (std.mem.eql(u8, key, "connections")) snapshot.connections = @intCast(@min(value, std.math.maxInt(u32)));
     inline for (.{ "execution", "requests" }) |group| {
         const Group = @TypeOf(@field(snapshot.counters, group));
         inline for (@typeInfo(Group).@"struct".fields) |field| {
@@ -503,6 +541,64 @@ test "the report round-trips through parseReport with ages, in-flight calls and 
             try testing.expectEqual(@as(u64, 10), snapshot.counters.requests.bytes_uploaded);
         }
     }
+}
+
+test "an invocation whose connections have all closed is finished at once; without that signal the idle rule applies" {
+    var now = std.atomic.Value(i64).init(0);
+    var registry = Registry.init(testing.allocator, .{ .clock = .{ .manual = &now } });
+    defer registry.deinit();
+    const io = testing.io;
+
+    registry.connectionOpened(io, "done");
+    registry.connectionOpened(io, "done");
+    registry.begin(io, "done");
+    registry.end(io, "done");
+    registry.connectionClosed(io, "done");
+    registry.connectionOpened(io, "open");
+    registry.countExecution(io, "untracked", .local);
+    // Ignored: no id, or an invocation the registry does not hold.
+    registry.connectionOpened(io, "");
+    registry.connectionClosed(io, "gone");
+    now.store(1 * std.time.ns_per_s, .release);
+
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try registry.appendReport(io, testing.allocator, &out);
+    try testing.expect(std.mem.indexOf(u8, out.items, "invocation done age_ms=1000 idle_ms=1000 in_flight=0 connections=1 ") != null);
+    var report = try parseReport(testing.allocator, out.items);
+    defer report.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 3), report.invocations.len);
+
+    for (report.invocations) |snapshot| {
+        if (std.mem.eql(u8, snapshot.id, "done")) {
+            // One of its two connections is still open: not finished yet.
+            try testing.expectEqual(@as(?u32, 1), snapshot.connections);
+            try testing.expect(!snapshot.finished());
+        } else if (std.mem.eql(u8, snapshot.id, "untracked")) {
+            try testing.expectEqual(@as(?u32, null), snapshot.connections);
+            try testing.expect(!snapshot.finished());
+        }
+    }
+
+    registry.connectionClosed(io, "done");
+    registry.connectionClosed(io, "done");
+    out.clearRetainingCapacity();
+    try registry.appendReport(io, testing.allocator, &out);
+    var closed = try parseReport(testing.allocator, out.items);
+    defer closed.deinit(testing.allocator);
+    for (closed.invocations) |snapshot| {
+        if (!std.mem.eql(u8, snapshot.id, "done")) continue;
+        // Closed below zero stays at zero; idle only 1 s, yet finished.
+        try testing.expectEqual(@as(?u32, 0), snapshot.connections);
+        try testing.expect(snapshot.idle_ms < idle_after_ms);
+        try testing.expect(snapshot.finished());
+    }
+
+    // A call in flight keeps an invocation running whatever its connections.
+    try testing.expect(!(Snapshot{ .id = "x", .in_flight = 1, .connections = 0, .idle_ms = 60_000 }).finished());
+    // An older daemon's report has no connections key: the idle rule decides.
+    try testing.expect((Snapshot{ .id = "x", .idle_ms = idle_after_ms }).finished());
+    try testing.expect(!(Snapshot{ .id = "x", .idle_ms = idle_after_ms - 1 }).finished());
 }
 
 test "parseReport ignores unknown keys and lines, and rejects a malformed invocation line" {

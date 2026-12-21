@@ -9,7 +9,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(arena);
 
     if (args.len > 1 and std.mem.eql(u8, args[1], "serve-vm")) {
-        const options = try actiond.vm_host.parseServeVmArgs(args[2..]);
+        const options = try actiond.vm_host.parseServeVmArgsOrExplain(args[2..]);
         // Every Bazel connection holds a socket and a vsock stream; the
         // default soft limit (256) is too low for a daemon shared by several
         // Bazel servers.
@@ -42,7 +42,9 @@ pub fn main(init: std.process.Init) !void {
     try stdout.print(
         \\darwin-actiond zig={s} bazel={s}
         \\usage:
-        \\  darwin-actiond serve-vm [--kernel=/path/Image[.zst]] [--initramfs=/path/initramfs.cpio[.zst]] [--runtime-image=/path/runtimes.sqfs] [--cas-image=/path/cas.ext4] [--listen=127.0.0.1:8980] [--root=/tmp/actiond-vm] [--actiondfs-stats-path=/path/stats.txt] [--default-libc=glibc2.35] [--default-shell=bash]
+        \\  darwin-actiond serve-vm [--kernel=/path/Image[.zst]] [--initramfs=/path/initramfs.cpio[.zst]] [--runtime-image=/path/runtimes.sqfs] [--cas-image=/path/cas.ext4] [--listen=127.0.0.1:8980] [--listen-unix=/path/dir/actiond.sock] [--root=/tmp/actiond-vm] [--actiondfs-stats-path=/path/stats.txt] [--default-libc=glibc2.35] [--default-shell=bash]
+        \\      --listen-unix serves on a Unix socket in a directory only you can reach (mode 0700);
+        \\      with it and no --listen, no TCP port is opened.
         \\{s}{s}
     , .{
         actiond.version.zig,

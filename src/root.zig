@@ -49,6 +49,7 @@ pub const slot_pool = @import("slot_pool.zig");
 pub const staged_cas_index = @import("staged_cas_index.zig");
 pub const tls_stream = @import("tls_stream.zig");
 pub const tree_service = @import("tree_service.zig");
+pub const unix_socket = @import("unix_socket.zig");
 pub const upstream = @import("upstream.zig");
 pub const upstream_grpc = @import("upstream_grpc.zig");
 pub const upstream_tunnel = @import("upstream_tunnel.zig");
@@ -111,6 +112,7 @@ test {
     _ = staged_cas_index;
     _ = tls_stream;
     _ = tree_service;
+    _ = unix_socket;
     _ = upstream;
     _ = upstream_grpc;
     _ = upstream_tunnel;

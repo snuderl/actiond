@@ -9,7 +9,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(arena);
 
     if (args.len > 1 and std.mem.eql(u8, args[1], "serve-vm")) {
-        const options = try actiond.vm_host.parseServeVmArgs(args[2..]);
+        const options = try actiond.vm_host.parseServeVmArgsOrExplain(args[2..]);
         return actiond.windows_vm_host.serve(io, std.heap.smp_allocator, options, embedded_assets);
     }
 

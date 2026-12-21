@@ -20,11 +20,17 @@ const builtin = @import("builtin");
 const std = @import("std");
 const cli_stats = @import("cli_stats.zig");
 const root_lock = @import("root_lock.zig");
+const unix_socket = @import("unix_socket.zig");
 const vm_host = @import("vm_host.zig");
 
 pub const default_label = "dev.actiond";
 pub const binary_name = "darwin-actiond";
-pub const default_listen = "127.0.0.1:8980";
+pub const default_listen = vm_host.default_listen;
+/// The socket `install` serves on unless `--listen-unix` says otherwise,
+/// under the home directory: short (a socket path is limited to 103 bytes on
+/// macOS) and free of spaces, so it can be pasted into `~/.bazelrc` as is.
+pub const default_socket_dir = ".actiond";
+pub const default_socket_name = "actiond.sock";
 
 /// Seconds launchd waits after SIGTERM before SIGKILL. Its default, 20 s, is
 /// too short for the guest flush (sync, then freeze, of a CAS disk image
@@ -39,12 +45,14 @@ pub const usage =
     \\      Copy this binary to DIR (default ~/Library/Application Support/actiond),
     \\      write ~/Library/LaunchAgents/<label>.plist running `serve-vm` with the
     \\      flags (default --root ~/Library/Caches/actiond/vm), and (re)start it.
+    \\      It serves on the Unix socket ~/.actiond/actiond.sock (--listen-unix=PATH
+    \\      to move it) and opens no TCP port unless you pass --listen=HOST:PORT.
     \\      Installing again replaces the flags. Never put credentials in the flags.
     \\  service upgrade   [--label=L]   Copy this binary over the installed one, keep the flags, restart.
     \\  service start     [--label=L]   Load and start the installed agent.
     \\  service stop      [--label=L]   SIGTERM (the guest CAS is flushed), wait for exit, unload.
     \\  service restart   [--label=L]   stop, then start.
-    \\  service status    [--label=L]   State, pid, flags, uptime, and whether the port answers.
+    \\  service status    [--label=L]   State, pid, uptime, whether the socket/port answers, and the Bazel flags.
     \\  service uninstall [--label=L]   stop, then remove the plist (the binary, root and log stay).
     \\
 ;
@@ -112,16 +120,19 @@ pub fn validateLabel(label: []const u8) !void {
 
 /// serve-vm flags whose value is a path: made absolute, because launchd
 /// starts the agent in `/`.
-const path_flags = [_][]const u8{ "root", "cas-image", "kernel", "initramfs", "runtime-image", "actiondfs-stats-path" };
+const path_flags = [_][]const u8{ "root", "cas-image", "kernel", "initramfs", "runtime-image", "actiondfs-stats-path", "listen-unix" };
 /// The one serve-vm flag that may stand alone.
 const bare_bool_flags = [_][]const u8{"upstream-echo-check"};
 
 /// Rewrites serve-vm flags as `--name=value`, makes path values absolute
-/// against `cwd`, adds `--root=<default_root>` when absent, then validates
-/// them with `vm_host.parseServeVmArgs`. Strings are allocated in `arena`.
-pub fn normalizeServeArgs(arena: std.mem.Allocator, args: []const []const u8, cwd: []const u8, default_root: []const u8) ![]const []const u8 {
+/// against `cwd`, adds `--root=<default_root>` and
+/// `--listen-unix=<default_socket>` when absent, then validates them with
+/// `vm_host.parseServeVmArgs`. So an install serves on the socket, and on
+/// TCP only when `--listen` is given. Strings are allocated in `arena`.
+pub fn normalizeServeArgs(arena: std.mem.Allocator, args: []const []const u8, cwd: []const u8, default_root: []const u8, default_socket: []const u8) ![]const []const u8 {
     var out: std.ArrayListUnmanaged([]const u8) = .empty;
     var has_root = false;
+    var has_socket = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -143,9 +154,11 @@ pub fn normalizeServeArgs(arena: std.mem.Allocator, args: []const []const u8, cw
             value = try std.fs.path.resolve(arena, &.{ cwd, value });
         }
         if (std.mem.eql(u8, name, "root")) has_root = true;
+        if (std.mem.eql(u8, name, "listen-unix")) has_socket = true;
         try out.append(arena, try std.fmt.allocPrint(arena, "--{s}={s}", .{ name, value }));
     }
     if (!has_root) try out.append(arena, try std.fmt.allocPrint(arena, "--root={s}", .{default_root}));
+    if (!has_socket) try out.append(arena, try std.fmt.allocPrint(arena, "--listen-unix={s}", .{default_socket}));
     _ = try vm_host.parseServeVmArgs(out.items);
     return out.items;
 }
@@ -162,6 +175,7 @@ pub const Paths = struct {
     binary: []const u8,
     log: []const u8,
     default_root: []const u8,
+    default_socket: []const u8,
 
     /// Defaults under `home`, overridden by `flags`. Allocated in `arena`.
     pub fn init(arena: std.mem.Allocator, home: []const u8, cwd: []const u8, flags: ServiceFlags) !Paths {
@@ -184,6 +198,7 @@ pub const Paths = struct {
             .binary = try std.fs.path.join(arena, &.{ install_dir, binary_name }),
             .log = log,
             .default_root = try std.fs.path.join(arena, &.{ home, "Library", "Caches", "actiond", "vm" }),
+            .default_socket = try std.fs.path.join(arena, &.{ home, default_socket_dir, default_socket_name }),
         };
     }
 };
@@ -431,13 +446,24 @@ const Launchd = struct {
     }
 };
 
-/// The `--listen` of the agent installed under the default label, for
-/// `stats` without `--listen`; null when none is installed.
+/// Where `stats` without `--listen` reaches the agent installed under the
+/// default label (`unix:PATH` when it has a socket); null when none is
+/// installed.
 pub fn installedListen(env: Env) ?[]const u8 {
     const paths = Paths.init(env.arena, env.home, env.cwd, .{}) catch return null;
     const installed = (readInstalled(env, paths) catch return null) orelse return null;
     const options = vm_host.parseServeVmArgs(installed.serveArgs()) catch return null;
-    return options.listen;
+    return vm_host.clientAddress(env.arena, options) catch null;
+}
+
+/// The Bazel flags that send remote execution and caching to the daemon
+/// `options` describes: its socket when it has one.
+pub fn bazelFlags(arena: std.mem.Allocator, options: vm_host.ServeVmOptions) ![]const u8 {
+    const target = if (options.listen_unix) |path|
+        try std.fmt.allocPrint(arena, "unix:{s}", .{path})
+    else
+        try std.fmt.allocPrint(arena, "grpc://{s}", .{options.listen orelse return error.NoListener});
+    return std.fmt.allocPrint(arena, "--remote_executor={s} --remote_cache={s}", .{ target, target });
 }
 
 fn readInstalled(env: Env, paths: Paths) !?Installed {
@@ -449,8 +475,10 @@ fn readInstalled(env: Env, paths: Paths) !?Installed {
 }
 
 fn install(env: Env, launchd: Launchd, paths: Paths, parsed: ParsedArgs) !u8 {
-    const serve_args = normalizeServeArgs(env.arena, parsed.serve_args, env.cwd, paths.default_root) catch |err| {
-        try env.out.print("service install: invalid serve-vm flags: {s}\n", .{@errorName(err)});
+    const serve_args = normalizeServeArgs(env.arena, parsed.serve_args, env.cwd, paths.default_root, paths.default_socket) catch |err| {
+        try env.out.print("service install: invalid serve-vm flags: {s}", .{@errorName(err)});
+        if (unix_socket.describeError(err)) |text| try env.out.print(" ({s})", .{text});
+        try env.out.writeAll("\n");
         return 2;
     };
     try warnAboutSecrets(env, serve_args);
@@ -577,14 +605,16 @@ fn processAlive(pid: u32) bool {
 fn waitUntilServing(env: Env, launchd: Launchd, paths: Paths) !u8 {
     const installed = (try readInstalled(env, paths)) orelse return notInstalled(env, paths);
     const options = try vm_host.parseServeVmArgs(installed.serveArgs());
+    const address = try vm_host.clientAddress(env.arena, options);
     const started = std.Io.Clock.awake.now(env.io);
-    try env.out.print("waiting for {s} to serve on {s} (a first start also unpacks the VM and formats the CAS image)\n", .{ paths.label, options.listen });
+    try env.out.print("waiting for {s} to serve on {s} (a first start also unpacks the VM and formats the CAS image)\n", .{ paths.label, address });
     while (started.durationTo(std.Io.Clock.awake.now(env.io)).toMilliseconds() < start_wait_ms) {
         if (try launchd.print()) |state| {
             if (state.pid) |pid| {
                 const lock = try probeRoot(env, options.root);
-                if (lock != null and lock.?.held and lock.?.pid == pid and cli_stats.answersCapabilities(env.io, env.arena, options.listen)) {
-                    try env.out.print("{s} is serving on {s} (pid {d})\n", .{ paths.label, options.listen, pid });
+                if (lock != null and lock.?.held and lock.?.pid == pid and cli_stats.answersCapabilities(env.io, env.arena, address)) {
+                    try env.out.print("{s} is serving on {s} (pid {d})\n", .{ paths.label, address, pid });
+                    try env.out.print("  bazel flags  {s}\n", .{try bazelFlags(env.arena, options)});
                     return 0;
                 }
             }
@@ -621,8 +651,18 @@ fn status(env: Env, launchd: Launchd, paths: Paths) !u8 {
     } else {
         try out.print("{s}: installed, not loaded (stopped; `service start` loads it)\n", .{paths.label});
     }
-    const answering = cli_stats.answersCapabilities(env.io, env.arena, options.listen);
-    try out.print("  listen     {s} ({s})\n", .{ options.listen, if (answering) "answers GetCapabilities" else "not answering" });
+    const address = try vm_host.clientAddress(env.arena, options);
+    const answering = cli_stats.answersCapabilities(env.io, env.arena, address);
+    if (options.listen_unix) |path| {
+        try out.print("  socket     {s} ({s})\n", .{ path, answerText(answering) });
+    }
+    if (options.listen) |listen| {
+        const tcp_answering = if (options.listen_unix == null) answering else cli_stats.answersCapabilities(env.io, env.arena, listen);
+        try out.print("  listen     {s} ({s})\n", .{ listen, answerText(tcp_answering) });
+    } else {
+        try out.writeAll("  listen     no TCP port\n");
+    }
+    try out.print("  bazel      {s}\n", .{try bazelFlags(env.arena, options)});
     try out.print("  upstream   {s}\n", .{options.upstream orelse "none (local only)"});
     if (options.scheduler) {
         try out.print("  mode       scheduler on, {s}\n", .{if (options.execution_mode) |mode| mode.name() else "remote-first"});
@@ -645,6 +685,10 @@ fn status(env: Env, launchd: Launchd, paths: Paths) !u8 {
     try out.print("  log        {s}\n", .{installed.log orelse "(none)"});
     const running = state != null and state.?.running;
     return if (running and answering) 0 else 1;
+}
+
+fn answerText(answering: bool) []const u8 {
+    return if (answering) "answers GetCapabilities" else "not answering";
 }
 
 fn notInstalled(env: Env, paths: Paths) !u8 {
@@ -699,21 +743,70 @@ test "normalizeServeArgs writes --name=value, absolutizes paths, defaults --root
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const args = try normalizeServeArgs(arena, &.{ "--listen", "127.0.0.1:8831", "--cas-image", "my cas/cas.ext4", "--upstream-echo-check", "--upstream=remote.buildbuddy.io:443", "--scheduler=on" }, "/Users/me/work dir", "/Users/me/Library/Caches/actiond/vm");
-    try testing.expectEqual(@as(usize, 6), args.len);
+    const socket = "/Users/me/.actiond/actiond.sock";
+    const args = try normalizeServeArgs(arena, &.{ "--listen", "127.0.0.1:8831", "--cas-image", "my cas/cas.ext4", "--upstream-echo-check", "--upstream=remote.buildbuddy.io:443", "--scheduler=on" }, "/Users/me/work dir", "/Users/me/Library/Caches/actiond/vm", socket);
+    try testing.expectEqual(@as(usize, 7), args.len);
     try testing.expectEqualStrings("--listen=127.0.0.1:8831", args[0]);
     try testing.expectEqualStrings("--cas-image=/Users/me/work dir/my cas/cas.ext4", args[1]);
     try testing.expectEqualStrings("--upstream-echo-check=true", args[2]);
     try testing.expectEqualStrings("--root=/Users/me/Library/Caches/actiond/vm", args[5]);
+    try testing.expectEqualStrings("--listen-unix=/Users/me/.actiond/actiond.sock", args[6]);
 
-    const explicit = try normalizeServeArgs(arena, &.{"--root=../vm"}, "/a/b", "/unused");
-    try testing.expectEqual(@as(usize, 1), explicit.len);
+    const explicit = try normalizeServeArgs(arena, &.{ "--root=../vm", "--listen-unix", "run/a.sock" }, "/a/b", "/unused", "/unused/s.sock");
+    try testing.expectEqual(@as(usize, 2), explicit.len);
     try testing.expectEqualStrings("--root=/a/vm", explicit[0]);
+    try testing.expectEqualStrings("--listen-unix=/a/b/run/a.sock", explicit[1]);
 
-    try testing.expectError(error.UnknownServeArgument, normalizeServeArgs(arena, &.{"--frobnicate=1"}, "/", "/r"));
-    try testing.expectError(error.MissingServeArgumentValue, normalizeServeArgs(arena, &.{"--listen"}, "/", "/r"));
-    try testing.expectError(error.ExecutionModeRequiresScheduler, normalizeServeArgs(arena, &.{"--execution-mode=local-first"}, "/", "/r"));
-    try testing.expectError(error.UnknownServeArgument, normalizeServeArgs(arena, &.{"serve-vm"}, "/", "/r"));
+    try testing.expectError(error.UnknownServeArgument, normalizeServeArgs(arena, &.{"--frobnicate=1"}, "/", "/r", socket));
+    try testing.expectError(error.MissingServeArgumentValue, normalizeServeArgs(arena, &.{"--listen"}, "/", "/r", socket));
+    try testing.expectError(error.ExecutionModeRequiresScheduler, normalizeServeArgs(arena, &.{"--execution-mode=local-first"}, "/", "/r", socket));
+    try testing.expectError(error.UnknownServeArgument, normalizeServeArgs(arena, &.{"serve-vm"}, "/", "/r", socket));
+}
+
+test "bazelFlags send Bazel to the socket when there is one, else to the TCP port" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqualStrings(
+        "--remote_executor=unix:/Users/me/.actiond/actiond.sock --remote_cache=unix:/Users/me/.actiond/actiond.sock",
+        try bazelFlags(arena, try vm_host.parseServeVmArgs(&.{ "--listen=127.0.0.1:8831", "--listen-unix=/Users/me/.actiond/actiond.sock" })),
+    );
+    // A TCP-only plist (what `upgrade` keeps from an older install).
+    try testing.expectEqualStrings(
+        "--remote_executor=grpc://127.0.0.1:8980 --remote_cache=grpc://127.0.0.1:8980",
+        try bazelFlags(arena, try vm_host.parseServeVmArgs(&.{"--root=/r"})),
+    );
+}
+
+test "install defaults to the socket alone; --listen adds a TCP port" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const paths = try Paths.init(arena, "/Users/me", "/cwd", .{});
+
+    const socket_only = try vm_host.parseServeVmArgs(try normalizeServeArgs(arena, &.{}, "/cwd", paths.default_root, paths.default_socket));
+    try testing.expectEqual(@as(?[]const u8, null), socket_only.listen);
+    try testing.expectEqualStrings("/Users/me/.actiond/actiond.sock", socket_only.listen_unix.?);
+
+    const both = try vm_host.parseServeVmArgs(try normalizeServeArgs(arena, &.{"--listen=127.0.0.1:8831"}, "/cwd", paths.default_root, paths.default_socket));
+    try testing.expectEqualStrings("127.0.0.1:8831", both.listen.?);
+    try testing.expectEqualStrings("/Users/me/.actiond/actiond.sock", both.listen_unix.?);
+
+    // A home too deep for a socket path fails at install, not at start.
+    var deep_home: [unix_socket.max_path_len]u8 = undefined;
+    @memset(&deep_home, 'h');
+    deep_home[0] = '/';
+    const deep = try Paths.init(arena, &deep_home, "/cwd", .{});
+    try testing.expectError(error.UnixSocketPathTooLong, normalizeServeArgs(arena, &.{}, "/cwd", deep.default_root, deep.default_socket));
+
+    // The plist carries the socket flag through a round trip.
+    const argv = try std.mem.concat(arena, []const u8, &.{ &.{ paths.binary, "serve-vm" }, try normalizeServeArgs(arena, &.{}, "/cwd", paths.default_root, paths.default_socket) });
+    const text = try renderPlist(arena, .{ .label = default_label, .program_arguments = argv, .log = paths.log });
+    try testing.expect(std.mem.indexOf(u8, text, "<string>--listen-unix=/Users/me/.actiond/actiond.sock</string>") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "--listen=") == null);
+    const reparsed = try vm_host.parseServeVmArgs((try parsePlist(arena, text)).serveArgs());
+    try testing.expectEqualStrings("/Users/me/.actiond/actiond.sock", reparsed.listen_unix.?);
+    try testing.expectEqual(@as(?[]const u8, null), reparsed.listen);
 }
 
 test "Paths default under the home directory and follow the overrides" {
@@ -725,6 +818,7 @@ test "Paths default under the home directory and follow the overrides" {
     try testing.expectEqualStrings("/Users/me/Library/Application Support/actiond/darwin-actiond", defaults.binary);
     try testing.expectEqualStrings("/Users/me/Library/Logs/actiond/dev.actiond.log", defaults.log);
     try testing.expectEqualStrings("/Users/me/Library/Caches/actiond/vm", defaults.default_root);
+    try testing.expectEqualStrings("/Users/me/.actiond/actiond.sock", defaults.default_socket);
 
     const custom = try Paths.init(arena, "/Users/me", "/tmp/t", .{ .label = "dev.actiond.test-7", .install_dir = "inst", .log = "logs/a.log", .launch_agents_dir = "/tmp/t/agents" });
     try testing.expectEqualStrings("/tmp/t/agents/dev.actiond.test-7.plist", custom.plist);

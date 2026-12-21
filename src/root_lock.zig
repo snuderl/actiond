@@ -33,8 +33,13 @@ pub const Lock = struct {
 /// Takes the lock without waiting. On contention returns `error.RootInUse`
 /// and sets `holder_pid` to the pid recorded by the holder, when readable.
 pub fn acquire(io: std.Io, root_dir: std.Io.Dir, holder_pid: *?u32) !Lock {
+    return acquireNamed(io, root_dir, file_name, holder_pid);
+}
+
+/// `acquire` on the lock file `name` in `dir` (the Unix socket's lock).
+pub fn acquireNamed(io: std.Io, dir: std.Io.Dir, name: []const u8, holder_pid: *?u32) !Lock {
     holder_pid.* = null;
-    var file = try root_dir.createFile(io, file_name, .{ .read = true, .truncate = false });
+    var file = try dir.createFile(io, name, .{ .read = true, .truncate = false });
     errdefer file.close(io);
     // A few quick retries: `probe` (from `service status`) holds a shared
     // lock for an instant, which must not refuse a daemon starting then.

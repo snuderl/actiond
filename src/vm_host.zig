@@ -9,6 +9,7 @@ const root_lock = @import("root_lock.zig");
 const routing_policy = @import("routing_policy.zig");
 const runtime_defaults = @import("runtime_defaults.zig");
 const scheduler = @import("scheduler.zig");
+const unix_socket = @import("unix_socket.zig");
 const upstream_tunnel = @import("upstream_tunnel.zig");
 const zstd = @import("zstd.zig");
 const zstd_test = if (builtin.is_test) @import("c") else struct {};
@@ -40,6 +41,9 @@ pub const PreparedVm = struct {
     root_dir: std.Io.Dir,
     /// Exclusive for as long as this daemon runs (`root_lock`).
     root_lock: ?root_lock.Lock = null,
+    /// `--listen-unix`: claimed (directory checked, socket lock held) up
+    /// front; bound once the guest is up.
+    unix_endpoint: ?unix_socket.Endpoint = null,
     assets: ResolvedAssets = .{},
     cas_image_path: []const u8 = "",
     owned_cas_image_path: ?[]u8 = null,
@@ -54,6 +58,7 @@ pub const PreparedVm = struct {
         if (self.owned_boot_kernel_path) |path| allocator.free(path);
         self.assets.deinit(allocator);
         if (self.owned_cas_image_path) |path| allocator.free(path);
+        if (self.unix_endpoint) |*endpoint| endpoint.release(io);
         if (self.root_lock) |*lock| lock.release(io);
         self.root_dir.close(io);
         self.* = undefined;
@@ -101,6 +106,21 @@ pub fn prepareVmStorage(
         }
         return err;
     };
+
+    // Before the VM boots, so a bad socket directory fails fast. The socket
+    // has its own lock: two daemons on different roots must not share it.
+    if (options.listen_unix) |path| {
+        prepared.unix_endpoint = unix_socket.Endpoint.claim(io, path, &holder_pid) catch |err| {
+            if (!builtin.is_test) {
+                if (err == error.UnixSocketInUse and holder_pid != null) {
+                    std.log.err("--listen-unix={s}: in use by another actiond (pid {d}); stop it first or pick another path", .{ path, holder_pid.? });
+                } else if (unix_socket.describeError(err)) |text| {
+                    std.log.err("--listen-unix={s}: {s}", .{ path, text });
+                }
+            }
+            return err;
+        };
+    }
 
     if (options.cas_image) |path| {
         prepared.cas_image_path = path;
@@ -268,8 +288,16 @@ fn embeddedAssetMatches(
     return std.mem.eql(u8, &actual_hash, expected_hash);
 }
 
+pub const default_listen = "127.0.0.1:8980";
+
 pub const ServeVmOptions = struct {
-    listen: []const u8 = "127.0.0.1:8980",
+    /// TCP `host:port`; null opens no TCP listener. Defaults to
+    /// `default_listen` unless `--listen-unix` is given without `--listen`.
+    listen: ?[]const u8 = default_listen,
+    /// `--listen-unix=PATH`: also (or, without `--listen`, only) serve on
+    /// this Unix socket, in a directory only this user can reach
+    /// (`unix_socket`). macOS and Linux hosts.
+    listen_unix: ?[]const u8 = null,
     root: []const u8 = if (builtin.os.tag == .windows) "actiond-vm" else "/tmp/actiond-vm",
     cas_image: ?[]const u8 = null,
     cas_image_size_mib: u64 = 32 * 1024,
@@ -372,6 +400,7 @@ const parseOnOff = parseBool;
 
 const ServeVmOption = enum {
     listen,
+    @"listen-unix",
     root,
     @"cas-image",
     @"cas-image-size-mib",
@@ -401,6 +430,7 @@ const ServeVmOption = enum {
 
 pub fn parseServeVmArgs(args: []const []const u8) !ServeVmOptions {
     var options: ServeVmOptions = .{};
+    var listen_given = false;
     var i: usize = 0;
     while (i < args.len) {
         const arg = args[i];
@@ -421,7 +451,15 @@ pub fn parseServeVmArgs(args: []const []const u8) !ServeVmOptions {
         };
 
         switch (option) {
-            .listen => options.listen = value,
+            .listen => {
+                _ = std.Io.net.IpAddress.parseLiteral(value) catch return error.InvalidListenAddress;
+                options.listen = value;
+                listen_given = true;
+            },
+            .@"listen-unix" => {
+                try unix_socket.validatePath(value);
+                options.listen_unix = value;
+            },
             .root => options.root = value,
             .@"cas-image" => options.cas_image = value,
             .@"cas-image-size-mib" => options.cas_image_size_mib = try std.fmt.parseInt(u64, value, 10),
@@ -458,7 +496,24 @@ pub fn parseServeVmArgs(args: []const []const u8) !ServeVmOptions {
         return error.UpstreamEchoCheckRequiresUpstream;
     }
     if (options.execution_mode != null and !options.scheduler) return error.ExecutionModeRequiresScheduler;
+    // A Unix socket alone opens no TCP port; `--listen` adds one.
+    if (options.listen_unix != null and !listen_given) options.listen = null;
     return options;
+}
+
+/// `parseServeVmArgs`, logging a sentence for the socket errors first.
+pub fn parseServeVmArgsOrExplain(args: []const []const u8) !ServeVmOptions {
+    return parseServeVmArgs(args) catch |err| {
+        if (unix_socket.describeError(err)) |text| std.log.err("--listen-unix: {s}", .{text});
+        return err;
+    };
+}
+
+/// How a client reaches the daemon `options` describes, in the form
+/// `cli_stats` takes: `unix:PATH` when it has a socket, else its TCP address.
+pub fn clientAddress(allocator: std.mem.Allocator, options: ServeVmOptions) ![]const u8 {
+    if (options.listen_unix) |path| return std.fmt.allocPrint(allocator, "unix:{s}", .{path});
+    return allocator.dupe(u8, options.listen orelse return error.NoListener);
 }
 
 /// `on`/`true`/`1` or `off`/`false`/`0`.
@@ -603,8 +658,10 @@ pub fn serveGrpcBridge(
     io: std.Io,
     allocator: std.mem.Allocator,
     options: ServeVmOptions,
+    prepared: *PreparedVm,
     machine: anytype,
 ) !void {
+    const endpoint: ?*unix_socket.Endpoint = if (prepared.unix_endpoint) |*e| e else null;
     var fd_client = control_transport_fd.Client{ .opener = machine.opener() };
     defer fd_client.deinit(io);
     var upstream_control: UpstreamControl = .{ .client = &fd_client, .allocator = allocator };
@@ -617,7 +674,7 @@ pub fn serveGrpcBridge(
         try background_tasks.concurrent(io, actiondfsStatsTask, .{ io, allocator, &fd_client, stats_path });
     }
     if (installStopSignalHandlers()) {
-        try background_tasks.concurrent(io, stopOnSignalTask, .{ io, allocator, &fd_client });
+        try background_tasks.concurrent(io, stopOnSignalTask, .{ io, allocator, &fd_client, endpoint });
     }
     if (options.upstream) |upstream| {
         tunnel = .{
@@ -629,7 +686,7 @@ pub fn serveGrpcBridge(
             try background_tasks.concurrent(io, upstreamEchoCheckTask, .{ io, allocator, &fd_client });
         }
     }
-    return grpc_vsock_bridge.serve(io, options.listen, machine);
+    return grpc_vsock_bridge.serve(io, .{ .tcp = options.listen, .unix = endpoint }, machine);
 }
 
 /// Set by the SIGTERM/SIGINT handler; read by `stopOnSignalTask`.
@@ -662,8 +719,13 @@ fn stopOnSignalTask(
     io: std.Io,
     allocator: std.mem.Allocator,
     client: *control_transport_fd.Client,
+    endpoint: ?*unix_socket.Endpoint,
 ) std.Io.Cancelable!void {
     while (!stop_requested.load(.acquire)) try io.sleep(.fromMilliseconds(100), .awake);
+    // The exit below skips deferred cleanup. New clients now fail at once
+    // instead of waiting on a daemon that is going away; the socket lock is
+    // held until exit, so no other daemon's socket can be removed here.
+    if (endpoint) |e| e.removeSocket();
     std.log.info("stopping: flushing the guest CAS", .{});
     if (syncGuest(io, allocator, client)) |_| {
         std.log.info("stopping: guest CAS flushed", .{});
@@ -871,7 +933,7 @@ test "parseServeVmArgs accepts VM flags" {
         "--actiondfs-stats-path=/tmp/actiondfs_stats.txt",
     });
 
-    try std.testing.expectEqualStrings("127.0.0.1:9999", options.listen);
+    try std.testing.expectEqualStrings("127.0.0.1:9999", options.listen.?);
     try std.testing.expectEqualStrings("/tmp/actiond-vm-test", options.root);
     try std.testing.expectEqualStrings("/tmp/Image", options.kernel.?);
     try std.testing.expectEqualStrings("/tmp/initramfs.cpio.zst", options.initramfs.?);
@@ -883,6 +945,71 @@ test "parseServeVmArgs accepts VM flags" {
     try std.testing.expectEqual(@as(u32, 1234), options.start_timeout_ms);
     try std.testing.expectEqual(@as(u32, 5678), options.connect_timeout_ms);
     try std.testing.expectEqualStrings("/tmp/actiondfs_stats.txt", options.actiondfs_stats_path.?);
+}
+
+test "--listen-unix alone opens no TCP listener; --listen adds one; neither keeps the TCP default" {
+    if (!unix_socket.supported) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const defaults = try parseServeVmArgs(&.{});
+    try std.testing.expectEqualStrings(default_listen, defaults.listen.?);
+    try std.testing.expectEqual(@as(?[]const u8, null), defaults.listen_unix);
+
+    const socket_only = try parseServeVmArgs(&.{"--listen-unix=/Users/me/.actiond/actiond.sock"});
+    try std.testing.expectEqual(@as(?[]const u8, null), socket_only.listen);
+    try std.testing.expectEqualStrings("/Users/me/.actiond/actiond.sock", socket_only.listen_unix.?);
+    const socket_address = try clientAddress(allocator, socket_only);
+    defer allocator.free(socket_address);
+    try std.testing.expectEqualStrings("unix:/Users/me/.actiond/actiond.sock", socket_address);
+
+    // Both, in either order.
+    for ([_][]const []const u8{
+        &.{ "--listen=127.0.0.1:8831", "--listen-unix=/r/s.sock" },
+        &.{ "--listen-unix", "/r/s.sock", "--listen", "127.0.0.1:8831" },
+    }) |args| {
+        const both = try parseServeVmArgs(args);
+        try std.testing.expectEqualStrings("127.0.0.1:8831", both.listen.?);
+        try std.testing.expectEqualStrings("/r/s.sock", both.listen_unix.?);
+    }
+    const tcp_only = try clientAddress(allocator, try parseServeVmArgs(&.{"--listen=127.0.0.1:8831"}));
+    defer allocator.free(tcp_only);
+    try std.testing.expectEqualStrings("127.0.0.1:8831", tcp_only);
+
+    try std.testing.expectError(error.UnixSocketPathNotAbsolute, parseServeVmArgs(&.{"--listen-unix=actiond.sock"}));
+    try std.testing.expectError(error.InvalidUnixSocketPath, parseServeVmArgs(&.{"--listen-unix=/actiond.sock"}));
+    var long: [unix_socket.max_path_len + 1]u8 = undefined;
+    @memset(&long, 'a');
+    long[0] = '/';
+    long[2] = '/';
+    try std.testing.expectError(error.UnixSocketPathTooLong, parseServeVmArgs(&.{ "--listen-unix", &long }));
+    try std.testing.expectError(error.InvalidListenAddress, parseServeVmArgs(&.{"--listen=localhost:8980"}));
+}
+
+test "prepareVmStorage refuses a socket directory others can reach before touching the root" {
+    if (!unix_socket.supported) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const root = try absoluteSubPath(io, allocator, tmp.dir, "root");
+    defer allocator.free(root);
+    var short: unix_socket.ShortTmpDir = .{};
+    try short.init();
+    defer short.deinit();
+    var buffer: [96]u8 = undefined;
+    const open_dir = short.join(&buffer, "open");
+    try std.Io.Dir.cwd().createDir(io, open_dir, .default_dir);
+    var z: [96]u8 = undefined;
+    @memcpy(z[0..open_dir.len], open_dir);
+    z[open_dir.len] = 0;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(z[0..open_dir.len :0], 0o755));
+    var socket_buffer: [96]u8 = undefined;
+    const socket = short.join(&socket_buffer, "open/actiond.sock");
+
+    try std.testing.expectError(error.UnixSocketDirTooOpen, prepareVmStorage(io, allocator, .{ .root = root, .listen_unix = socket, .cas_image_size_mib = 1 }));
+    // No CAS image was created and the root lock was released.
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "root/cas.ext4", .{}));
+    var ok = try prepareVmStorage(io, allocator, .{ .root = root, .cas_image_size_mib = 1 });
+    ok.deinit(io, allocator);
 }
 
 test "parseServeVmArgs leaves the upstream tunnel off by default" {

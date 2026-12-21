@@ -22,7 +22,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (args.len > 1 and std.mem.eql(u8, args[1], "serve-vm")) {
-        const options = try actiond.vm_host.parseServeVmArgs(args[2..]);
+        const options = try actiond.vm_host.parseServeVmArgsOrExplain(args[2..]);
         return actiond.linux_vm_host.serve(io, std.heap.smp_allocator, options, embedded_qemu);
     }
 
@@ -58,7 +58,7 @@ pub fn main(init: std.process.Init) !void {
     try stdout.print(
         \\linux-actiond zig={s} bazel={s}
         \\usage:
-        \\  linux-actiond serve-vm [--kernel=/path/kernel] [--initramfs=/path/initramfs.cpio[.zst]] [--runtime-image=/path/runtimes.sqfs] [--cas-image=/path/cas.ext4] [--listen=127.0.0.1:8980] [--root=/tmp/actiond-vm] [--actiondfs-stats-path=/path/stats.txt]
+        \\  linux-actiond serve-vm [--kernel=/path/kernel] [--initramfs=/path/initramfs.cpio[.zst]] [--runtime-image=/path/runtimes.sqfs] [--cas-image=/path/cas.ext4] [--listen=127.0.0.1:8980] [--listen-unix=/path/dir/actiond.sock] [--root=/tmp/actiond-vm] [--actiondfs-stats-path=/path/stats.txt]
         \\
     , .{ actiond.version.zig, actiond.version.bazel });
     try stdout.flush();

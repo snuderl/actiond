@@ -44,9 +44,18 @@ You can also download the binary from the
 
 ```bash
 ./darwin-actiond_macos_arm64 serve-vm \
-  --listen=127.0.0.1:8980 \
+  --listen-unix="$HOME/.actiond/actiond.sock" \
   --root="$HOME/Library/Caches/actiond/vm"
 ```
+
+`--listen-unix` serves the Remote Execution API on a Unix domain socket and,
+without `--listen`, opens no TCP port. The socket's directory must belong to you
+and have mode 0700 (no group or other permission bits, not a symlink);
+`serve-vm` creates it that way when it is missing and refuses to start
+otherwise. The socket itself gets mode 0600. A lock on `<socket>.lock` keeps a
+second daemon from taking over a live socket; a socket left behind by a daemon
+that was killed is replaced on the next start, and a clean stop removes it.
+Socket paths are limited to 103 bytes on macOS and 107 on Linux.
 
 `--root` stores the VM state, including the guest-owned CAS and ActionCache.
 Reusing the same root keeps the local cache warm across worker restarts.
@@ -65,7 +74,8 @@ flags accept `on`/`true`/`1` and `off`/`false`/`0`.
 
 | Flag | Default | Purpose |
 | --- | --- | --- |
-| `--listen` | `127.0.0.1:8980` | Address for the public gRPC listener. |
+| `--listen` | `127.0.0.1:8980`, none with `--listen-unix` | TCP address for the public gRPC listener. Given together with `--listen-unix`, the daemon serves on both. |
+| `--listen-unix` | unset | Absolute path of a Unix socket to serve on, in a directory only you can reach (see [Start The Worker](#start-the-worker)). Without `--listen`, no TCP listener is opened. macOS and Linux hosts only; `windows-actiond` refuses it. |
 | `--root` | `/tmp/actiond-vm` (`actiond-vm` on Windows) | Directory for VM state and the default CAS image. |
 | `--memory-mib` | `512` | Guest memory. Raise it for compilers and JVM tools; 512 MiB is too small for many C++ and JVM builds and gets actions OOM-killed. |
 | `--cpus` | `2` | Guest vCPUs, which bounds how many actions run in parallel. |
@@ -92,7 +102,7 @@ For example, on a 16-core machine with 64 GB of memory:
 
 ```bash
 ./darwin-actiond_macos_arm64 serve-vm \
-  --listen=127.0.0.1:8980 \
+  --listen-unix="$HOME/.actiond/actiond.sock" \
   --root="$HOME/Library/Caches/actiond/vm" \
   --memory-mib=24576 \
   --cpus=12
@@ -122,17 +132,30 @@ access to `/dev/kvm` and `/dev/vhost-vsock`:
 test -r /dev/kvm -a -w /dev/kvm
 sudo modprobe vhost_vsock
 ./linux-actiond_linux_x86_64 serve-vm \
-  --listen=127.0.0.1:8980 \
+  --listen-unix="$HOME/.actiond/actiond.sock" \
   --root="$HOME/.cache/actiond/vm"
 ```
 
 ## Point Bazel At actiond
 
-Add a config like this to your workspace `.bazelrc`:
+Bazel talks to actiond over its Unix socket. Bazel sends your remote
+credentials (`--remote_header`, for example a BuildBuddy API key that actiond
+forwards upstream) to whatever answers on the remote executor address, in
+plaintext. On a loopback TCP port, any local process, another user's included,
+can bind the port while actiond is not running and collect them; only you can
+create or connect to a socket in your 0700 directory.
+
+An rc file cannot expand `$HOME`, so the socket path goes in your own
+`~/.bazelrc`, one line with your home directory spelled out
+(`darwin-actiond service status` prints it):
 
 ```bazelrc
-build:actiond --remote_executor=grpc://127.0.0.1:8980
-build:actiond --remote_cache=grpc://127.0.0.1:8980
+build:actiond --remote_executor=unix:/Users/me/.actiond/actiond.sock --remote_cache=unix:/Users/me/.actiond/actiond.sock
+```
+
+The rest of the config can live in the workspace `.bazelrc`:
+
+```bazelrc
 build:actiond --spawn_strategy=remote
 build:actiond --genrule_strategy=remote
 build:actiond --remote_local_fallback=false
@@ -145,6 +168,13 @@ Then build with:
 ```bash
 bazel build --config=actiond //...
 ```
+
+Bazel (checked with 9.1 and 9.4) accepts `unix:` targets for both flags and
+speaks plaintext gRPC over the socket; nothing is resolved or dialed over the
+network. `--remote_proxy=unix:PATH` with `grpc://` placeholder targets works too.
+A daemon serving TCP (`--listen`) is reached with
+`--remote_executor=grpc://127.0.0.1:8980 --remote_cache=grpc://127.0.0.1:8980`;
+use that only where Bazel sends no credentials.
 
 Your Bazel workspace still needs toolchains and platforms that can run in Linux.
 `actiond` executes the actions Bazel sends it; it does not turn a macOS toolchain
@@ -176,8 +206,10 @@ Every flag after `install` is a `serve-vm` flag (see [VM Options](#vm-options)).
    restarts it only after an unclean exit (`KeepAlive` / `SuccessfulExit` false),
    gives it 120 s to flush on stop (`ExitTimeOut`; launchd's default is 20 s),
    and appends its output to `~/Library/Logs/actiond/dev.actiond.log`.
-3. Loads it into `gui/<uid>` and waits until it answers on `--listen`. The
-   first start also creates the CAS image.
+3. Serves on the socket `~/.actiond/actiond.sock` (`--listen-unix=PATH` moves
+   it) and opens no TCP port unless you pass `--listen=HOST:PORT`.
+4. Loads it into `gui/<uid>`, waits until it answers on the socket, and prints
+   the Bazel flags to use. The first start also creates the CAS image.
 
 Running `install` again replaces the flags and the binary and restarts the
 daemon. The flags are the whole configuration; there is no config file.
@@ -214,10 +246,16 @@ scenario 8 restarts the daemon mid-build with these flags).
 darwin-actiond service status
 ```
 
-It prints whether the agent is loaded and running, its pid, the listen address
-and whether it answers `GetCapabilities`, the upstream, the execution mode, the
-root, the uptime, and the binary, plist and log paths. It exits 0 only when the
-daemon is running and answering, 3 when it is not installed.
+It prints whether the agent is loaded and running, its pid, the socket and TCP
+address (if any) and whether they answer `GetCapabilities`, the exact
+`--remote_executor`/`--remote_cache` flags for your `~/.bazelrc`, the upstream,
+the execution mode, the root, the uptime, and the binary, plist and log paths.
+It exits 0 only when the daemon is running and answering, 3 when it is not
+installed.
+
+An agent installed before `--listen-unix` existed keeps its TCP-only flags
+through `service upgrade`; run `service install` again (without `--listen`) to
+move it to the socket, then switch your `~/.bazelrc` line.
 
 ### What did my build do?
 
@@ -231,9 +269,19 @@ For one invocation (Bazel's `--invocation_id`), `stats` shows how many actions
 ran locally or remotely, came from a cache, were merged with an identical running
 action or spilled to the upstream, the fallbacks by reason, ActionCache hits
 (local and upstream) and misses, and the bytes Bazel uploaded and downloaded
-and the daemon fetched from or uploaded to the upstream. `--listen` defaults to
-the installed daemon's. The daemon keeps the last 128 invocations in memory; a
+and the daemon fetched from or uploaded to the upstream. `--listen` (`unix:PATH`
+or `host:port`) defaults to the installed daemon's socket, or its TCP address
+when it has none. The daemon keeps the last 128 invocations in memory; a
 restart forgets them.
+
+An invocation counts as finished when it has no call in flight and either every
+connection that carried its calls has closed (Bazel closes them when the command
+ends) or the daemon has seen no call from it for 5 s. `--last` shows the most
+recently finished invocation, or the most recent one while all are running.
+Requests that carry no Bazel invocation id are kept together; they are not a
+build, so `--last` never shows them and `--list` prints them on a separate
+line after the invocations (`"unattributed"` in `--list --json`, `null` when
+there are none).
 
 ### Stop, start, upgrade, uninstall
 

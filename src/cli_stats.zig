@@ -1,17 +1,23 @@
 //! `actiond stats`: the per-invocation build summary of a running daemon,
 //! read over its public gRPC port (`invocation_stats.admin_stats_method`).
 //!
-//!   stats [--listen=HOST:PORT] [--last | --invocation=ID | --list] [--json]
+//!   stats [--listen=unix:PATH | --listen=HOST:PORT] [--last | --invocation=ID | --list] [--json]
 //!
 //! Without a selector it prints the last finished invocation. "Finished"
-//! means no call in flight for `invocation_stats.idle_after_ms`; the daemon
-//! cannot know when Bazel is done, so a build in a long local phase may look
-//! finished for a moment.
+//! means no call in flight and either every connection that carried the
+//! invocation closed (Bazel closes them when a command ends) or no call for
+//! `invocation_stats.idle_after_ms`; so a build in a long local phase may
+//! look finished for a moment.
+//!
+//! Calls without a Bazel invocation id are kept by the daemon in one bucket
+//! (id ""). It is not a build: `--last` never picks it, and `--list` shows it
+//! apart from the invocations.
 const std = @import("std");
 const grpc_client = @import("grpc_client.zig");
 const http2_client = @import("http2_client.zig");
 const invocation_stats = @import("invocation_stats.zig");
 const reapi_dispatch = @import("reapi_dispatch.zig");
+const unix_socket = @import("unix_socket.zig");
 const upstream_tunnel = @import("upstream_tunnel.zig");
 
 pub const Selector = union(enum) {
@@ -26,13 +32,31 @@ pub const Args = struct {
     json: bool = false,
 };
 
+/// Where a client reaches the daemon: `unix:/path/to.sock` or `host:port`.
+pub const DaemonAddress = union(enum) {
+    unix: []const u8,
+    tcp: struct { host: []const u8, port: u16 },
+};
+
+pub const unix_prefix = "unix:";
+
+pub fn parseDaemonAddress(text: []const u8) !DaemonAddress {
+    if (std.mem.startsWith(u8, text, unix_prefix)) {
+        const path = text[unix_prefix.len..];
+        try unix_socket.validatePath(path);
+        return .{ .unix = path };
+    }
+    const address = try upstream_tunnel.parseAddress(text);
+    return .{ .tcp = .{ .host = address.host, .port = address.port } };
+}
+
 pub fn parseArgs(args: []const []const u8) !Args {
     var out: Args = .{};
     var selectors: u32 = 0;
     for (args) |arg| {
         if (std.mem.startsWith(u8, arg, "--listen=")) {
             out.listen = arg["--listen=".len..];
-            _ = try upstream_tunnel.parseAddress(out.listen.?);
+            _ = try parseDaemonAddress(out.listen.?);
         } else if (std.mem.startsWith(u8, arg, "--invocation=")) {
             const id = arg["--invocation=".len..];
             if (id.len == 0) return error.MissingInvocationId;
@@ -55,20 +79,32 @@ pub fn parseArgs(args: []const []const u8) !Args {
 }
 
 pub const usage =
-    \\  stats [--listen=127.0.0.1:8980] [--last | --invocation=ID | --list] [--json]
+    \\  stats [--listen=unix:/path/actiond.sock | --listen=127.0.0.1:8980] [--last | --invocation=ID | --list] [--json]
     \\      Build summary of one Bazel invocation (default: the last finished one),
-    \\      or --list the invocations the daemon remembers. --listen defaults to the
-    \\      installed service's address, else 127.0.0.1:8980.
+    \\      or --list the invocations the daemon remembers, then the requests that
+    \\      carried no invocation id. --listen defaults to the installed service's
+    \\      address (its socket when it has one), else 127.0.0.1:8980.
     \\
 ;
 
-/// Calls `method` on the daemon at `listen` (h2c). Caller frees the result.
+/// Calls `method` on the daemon at `listen` (h2c, over TCP or the Unix
+/// socket). Caller frees the result.
 fn callDaemon(io: std.Io, allocator: std.mem.Allocator, listen: []const u8, method: []const u8, request: []const u8, timeout_ms: u64) ![]u8 {
-    const address = try upstream_tunnel.parseAddress(listen);
-    var tcp = http2_client.TcpDialer{ .host = address.host, .port = address.port };
-    var plain = http2_client.PlainConnector{ .dialer = tcp.dialer() };
+    var tcp: http2_client.TcpDialer = undefined;
+    var unix: http2_client.UnixDialer = undefined;
+    const dialer, const authority = switch (try parseDaemonAddress(listen)) {
+        .tcp => |address| blk: {
+            tcp = .{ .host = address.host, .port = address.port };
+            break :blk .{ tcp.dialer(), listen };
+        },
+        .unix => |path| blk: {
+            unix = .{ .path = path };
+            break :blk .{ unix.dialer(), "localhost" };
+        },
+    };
+    var plain = http2_client.PlainConnector{ .dialer = dialer };
     var client = grpc_client.Client.init(allocator, io, plain.connector(), .{
-        .authority = listen,
+        .authority = authority,
         .scheme = "http",
         .user_agent = "actiond-cli",
         .max_connections = 1,
@@ -120,10 +156,18 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, args: Args, default_listen:
 /// Renders `report` for `args` (pure, for tests). `now_ms` is the Unix time
 /// the report was read at.
 pub fn render(allocator: std.mem.Allocator, report: invocation_stats.Report, args: Args, now_ms: i64, out: *std.Io.Writer) !void {
-    // Oldest first.
-    const sorted = try allocator.dupe(invocation_stats.Snapshot, report.invocations);
-    defer allocator.free(sorted);
-    std.mem.sort(invocation_stats.Snapshot, sorted, {}, struct {
+    // Invocations with an id, oldest first; the unattributed bucket apart.
+    var sorted: std.ArrayListUnmanaged(invocation_stats.Snapshot) = .empty;
+    defer sorted.deinit(allocator);
+    var unattributed: ?invocation_stats.Snapshot = null;
+    for (report.invocations) |snapshot| {
+        if (snapshot.unattributed()) {
+            unattributed = snapshot;
+        } else {
+            try sorted.append(allocator, snapshot);
+        }
+    }
+    std.mem.sort(invocation_stats.Snapshot, sorted.items, {}, struct {
         fn lessThan(_: void, a: invocation_stats.Snapshot, b: invocation_stats.Snapshot) bool {
             return a.age_ms > b.age_ms;
         }
@@ -131,11 +175,11 @@ pub fn render(allocator: std.mem.Allocator, report: invocation_stats.Report, arg
 
     switch (args.selector) {
         .list => {
-            if (args.json) return writeListJson(report, sorted, now_ms, out);
-            return writeListText(report, sorted, now_ms, out);
+            if (args.json) return writeListJson(report, sorted.items, unattributed, now_ms, out);
+            return writeListText(report, sorted.items, unattributed, now_ms, out);
         },
         .last, .invocation => {
-            const found = select(sorted, args.selector) orelse {
+            const found = select(sorted.items, args.selector) orelse {
                 if (args.json) {
                     try out.writeAll("null\n");
                 } else switch (args.selector) {
@@ -154,7 +198,8 @@ pub fn render(allocator: std.mem.Allocator, report: invocation_stats.Report, arg
 }
 
 /// `.last`: the most recently active finished invocation, or, while every
-/// one is still running, the most recently active one.
+/// one is still running, the most recently active one. `sorted` holds only
+/// invocations with an id.
 fn select(sorted: []const invocation_stats.Snapshot, selector: Selector) ?invocation_stats.Snapshot {
     switch (selector) {
         .invocation => |id| {
@@ -205,8 +250,8 @@ fn writeSummaryText(s: invocation_stats.Snapshot, now_ms: i64, out: *std.Io.Writ
     try out.print("  transfer   Bazel uploaded {f}, downloaded {f}; upstream fetched {f}, uploaded {f}\n", .{ Bytes{ .n = r.bytes_uploaded }, Bytes{ .n = r.bytes_downloaded }, Bytes{ .n = r.upstream_bytes_fetched }, Bytes{ .n = r.upstream_bytes_uploaded } });
 }
 
-fn writeListText(report: invocation_stats.Report, sorted: []const invocation_stats.Snapshot, now_ms: i64, out: *std.Io.Writer) !void {
-    try out.print("{d} invocations (the daemon keeps the last {d}), oldest first\n", .{ report.retained, report.max });
+fn writeListText(report: invocation_stats.Report, sorted: []const invocation_stats.Snapshot, unattributed: ?invocation_stats.Snapshot, now_ms: i64, out: *std.Io.Writer) !void {
+    try out.print("{d} invocations (the daemon keeps the last {d}), oldest first\n", .{ sorted.len, report.max });
     try out.print("{s:<36}  {s:<20}  {s:>8}  {s:<8}  {s:>6}  {s:>6}  {s:>6}  {s:>6}  {s:>7}  {s:>9}\n", .{ "INVOCATION", "STARTED (UTC)", "ACTIVE", "STATE", "EXEC", "LOCAL", "REMOTE", "CACHED", "AC HITS", "FALLBACKS" });
     for (sorted) |s| {
         const e = s.counters.execution;
@@ -225,6 +270,17 @@ fn writeListText(report: invocation_stats.Report, sorted: []const invocation_sta
             e.fallbacks_to_local + e.fallbacks_to_remote,
         });
     }
+    const u = unattributed orelse return;
+    const r = u.counters.requests;
+    var last: [32]u8 = undefined;
+    try out.print("\nwithout an invocation id (not a build): {d} Execute requests, {d} cache lookups, Bazel uploaded {f}, downloaded {f}; first {f}, last {s} ago\n", .{
+        r.execute_requests,
+        r.ac_lookups,
+        Bytes{ .n = r.bytes_uploaded },
+        Bytes{ .n = r.bytes_downloaded },
+        Utc{ .ms = startedMs(u, now_ms) },
+        (Duration{ .ms = u.idle_ms }).text(&last),
+    });
 }
 
 const JsonEntry = struct {
@@ -278,7 +334,9 @@ fn jsonEntry(s: invocation_stats.Snapshot, now_ms: i64) JsonEntry {
     };
 }
 
-fn writeListJson(report: invocation_stats.Report, sorted: []const invocation_stats.Snapshot, now_ms: i64, out: *std.Io.Writer) !void {
+/// `{retained, max, invocations: [...], unattributed: entry | null}`;
+/// `invocations` holds only entries with an id, oldest first.
+fn writeListJson(report: invocation_stats.Report, sorted: []const invocation_stats.Snapshot, unattributed: ?invocation_stats.Snapshot, now_ms: i64, out: *std.Io.Writer) !void {
     var stringify: std.json.Stringify = .{ .writer = out, .options = .{ .whitespace = .indent_2 } };
     try stringify.beginObject();
     try stringify.objectField("retained");
@@ -289,6 +347,8 @@ fn writeListJson(report: invocation_stats.Report, sorted: []const invocation_sta
     try stringify.beginArray();
     for (sorted) |s| try stringify.write(jsonEntry(s, now_ms));
     try stringify.endArray();
+    try stringify.objectField("unattributed");
+    if (unattributed) |u| try stringify.write(jsonEntry(u, now_ms)) else try stringify.write(null);
     try stringify.endObject();
     try out.writeAll("\n");
 }
@@ -383,6 +443,80 @@ test "parseArgs picks one selector, validates --listen and rejects the unknown" 
     try testing.expectError(error.UnknownStatsArgument, parseArgs(&.{"--verbose"}));
 }
 
+test "parseDaemonAddress takes unix:PATH and host:port" {
+    if (!unix_socket.supported) return error.SkipZigTest;
+    const unix = try parseDaemonAddress("unix:/Users/me/.actiond/actiond.sock");
+    try testing.expectEqualStrings("/Users/me/.actiond/actiond.sock", unix.unix);
+    const tcp = try parseDaemonAddress("127.0.0.1:8831");
+    try testing.expectEqualStrings("127.0.0.1", tcp.tcp.host);
+    try testing.expectEqual(@as(u16, 8831), tcp.tcp.port);
+    try testing.expectEqualStrings("unix:/tmp/a/s.sock", (try parseArgs(&.{"--listen=unix:/tmp/a/s.sock"})).listen.?);
+
+    try testing.expectError(error.UnixSocketPathNotAbsolute, parseDaemonAddress("unix:actiond.sock"));
+    try testing.expectError(error.UnixSocketPathNotAbsolute, parseDaemonAddress("unix:"));
+    try testing.expectError(error.UnixSocketPathNotAbsolute, parseDaemonAddress("unix:./x/s.sock"));
+    var long: [unix_socket.max_path_len + 8]u8 = undefined;
+    @memcpy(long[0..8], "unix:/a/");
+    @memset(long[8..], 'b');
+    try testing.expectError(error.UnixSocketPathTooLong, parseDaemonAddress(&long));
+}
+
+test "stats and GetCapabilities reach the guest through the bridge's Unix socket" {
+    if (!unix_socket.supported) return error.SkipZigTest;
+    const io = testing.io;
+    var registry = invocation_stats.Registry.init(testing.allocator, .{});
+    defer registry.deinit();
+    registry.countExecution(io, "over-the-socket", .local);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cas = @import("cas.zig");
+    var server = reapi_dispatch.Server.init(cas.Store.init(tmp.dir));
+    server.invocations = &registry;
+    // Stands in for the guest's gRPC server behind vsock.
+    var guest: grpc_client.TestServer = undefined;
+    try guest.start(io, @import("grpc_http2_server.zig").Dispatcher.fromReapiServer(&server));
+    defer guest.stop();
+    const FakeMachine = struct {
+        port: u16,
+        pub fn connectControlPort(self: *@This(), _: u32) !std.posix.fd_t {
+            const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(self.port) };
+            const stream = try address.connect(testing.io, .{ .mode = .stream });
+            return stream.socket.handle;
+        }
+    };
+    var machine: FakeMachine = .{ .port = guest.port };
+    const Bridge = struct {
+        fn serve(task_io: std.Io, endpoint: *unix_socket.Endpoint, m: *FakeMachine) !void {
+            // Socket only: the bridge opens no TCP listener.
+            return @import("grpc_vsock_bridge.zig").serve(task_io, .{ .unix = endpoint }, m);
+        }
+    };
+
+    var short: unix_socket.ShortTmpDir = .{};
+    try short.init();
+    defer short.deinit();
+    var path_buffer: [96]u8 = undefined;
+    const path = short.join(&path_buffer, "run/actiond.sock");
+    var holder: ?u32 = null;
+    var endpoint = try unix_socket.Endpoint.claim(io, path, &holder);
+    defer endpoint.release(io);
+    var bridge = try io.concurrent(Bridge.serve, .{ io, &endpoint, &machine });
+    defer _ = bridge.cancel(io) catch {};
+
+    var address_buffer: [128]u8 = undefined;
+    const address = try std.fmt.bufPrint(&address_buffer, "unix:{s}", .{path});
+    var attempts: u32 = 0;
+    while (!answersCapabilities(io, testing.allocator, address)) : (attempts += 1) {
+        if (attempts == 300) return error.BridgeNeverAnswered;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    const text = try fetchReport(io, testing.allocator, address);
+    defer testing.allocator.free(text);
+    var report = try invocation_stats.parseReport(testing.allocator, text);
+    defer report.deinit(testing.allocator);
+    try testing.expectEqualStrings("over-the-socket", report.invocations[0].id);
+}
+
 /// now = 2026-12-20 14:00:00 UTC.
 const test_now_ms: i64 = 1797775200000;
 
@@ -450,6 +584,109 @@ test "--last falls back to the most recent invocation while all are running" {
     defer out.deinit();
     try render(testing.allocator, .{ .retained = 2, .max = 128, .invocations = &only_running }, .{}, test_now_ms, &out.writer);
     try testing.expect(std.mem.startsWith(u8, out.written(), "invocation b (running)\n"));
+}
+
+/// A build, an unattributed bucket newer than it (as an upload without an id
+/// during the build would leave it) and an older build.
+fn reportWithUnattributed(invocations: []invocation_stats.Snapshot) invocation_stats.Report {
+    return .{ .retained = invocations.len, .max = 128, .invocations = invocations };
+}
+
+var with_unattributed = [_]invocation_stats.Snapshot{
+    .{ .id = "older-build", .age_ms = 900_000, .idle_ms = 800_000, .counters = .{ .execution = .{ .local = 2 } } },
+    .{ .id = "", .age_ms = 70_000, .idle_ms = 6_000, .counters = .{ .requests = .{ .bytes_uploaded = 315 * 1024 } } },
+    .{ .id = "the-build", .age_ms = 80_000, .idle_ms = 9_000, .counters = .{ .execution = .{ .remote = 676 }, .requests = .{ .execute_requests = 676 } } },
+};
+
+test "--last never picks the bucket of calls without an invocation id, even when it is newer" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try render(testing.allocator, reportWithUnattributed(&with_unattributed), .{}, test_now_ms, &out.writer);
+    try testing.expect(std.mem.startsWith(u8, out.written(), "invocation the-build (finished)\n"));
+
+    var json: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer json.deinit();
+    try render(testing.allocator, reportWithUnattributed(&with_unattributed), .{ .json = true }, test_now_ms, &json.writer);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json.written(), .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("the-build", parsed.value.object.get("invocation_id").?.string);
+
+    // Only the bucket: there is no last invocation.
+    var only_bucket = [_]invocation_stats.Snapshot{with_unattributed[1]};
+    var none: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer none.deinit();
+    try testing.expectError(error.InvocationNotFound, render(testing.allocator, reportWithUnattributed(&only_bucket), .{}, test_now_ms, &none.writer));
+    try testing.expectEqualStrings("no invocations yet\n", none.written());
+    var none_json: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer none_json.deinit();
+    try testing.expectError(error.InvocationNotFound, render(testing.allocator, reportWithUnattributed(&only_bucket), .{ .json = true }, test_now_ms, &none_json.writer));
+    try testing.expectEqualStrings("null\n", none_json.written());
+}
+
+test "--last picks a build whose connections closed a moment ago over an older finished one" {
+    var invocations = [_]invocation_stats.Snapshot{
+        .{ .id = "older", .age_ms = 600_000, .idle_ms = 500_000 },
+        .{ .id = "just-done", .age_ms = 40_000, .idle_ms = 800, .connections = 0 },
+        // Quiet for a moment but its connection is open: still running.
+        .{ .id = "other-server", .age_ms = 30_000, .idle_ms = 500, .connections = 1 },
+    };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try render(testing.allocator, reportWithUnattributed(&invocations), .{}, test_now_ms, &out.writer);
+    try testing.expect(std.mem.startsWith(u8, out.written(), "invocation just-done (finished)\n"));
+
+    var list: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer list.deinit();
+    try render(testing.allocator, reportWithUnattributed(&invocations), .{ .selector = .list }, test_now_ms, &list.writer);
+    var lines = std.mem.splitScalar(u8, list.written(), '\n');
+    _ = lines.next();
+    _ = lines.next();
+    _ = lines.next();
+    try testing.expect(std.mem.indexOf(u8, lines.next().?, " finished ") != null);
+    try testing.expect(std.mem.indexOf(u8, lines.next().?, " running ") != null);
+}
+
+test "--list shows the calls without an invocation id after the invocations, labelled, and not counted as one" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try render(testing.allocator, reportWithUnattributed(&with_unattributed), .{ .selector = .list }, test_now_ms, &out.writer);
+    var lines = std.mem.splitScalar(u8, out.written(), '\n');
+    try testing.expectEqualStrings("2 invocations (the daemon keeps the last 128), oldest first", lines.next().?);
+    try testing.expect(std.mem.startsWith(u8, lines.next().?, "INVOCATION"));
+    try testing.expect(std.mem.startsWith(u8, lines.next().?, "older-build "));
+    try testing.expect(std.mem.startsWith(u8, lines.next().?, "the-build "));
+    try testing.expectEqualStrings("", lines.next().?);
+    try testing.expectEqualStrings("without an invocation id (not a build): 0 Execute requests, 0 cache lookups, Bazel uploaded 315.0 KiB, downloaded 0 B; first 2026-12-20 13:58:50, last 6s ago", lines.next().?);
+    try testing.expectEqualStrings("", lines.next().?);
+    try testing.expectEqual(@as(?[]const u8, null), lines.next());
+
+    // Without the bucket there is no such line.
+    const plain = try renderForTest(.{ .selector = .list });
+    defer testing.allocator.free(plain);
+    try testing.expect(std.mem.indexOf(u8, plain, "without an invocation id") == null);
+}
+
+test "--list --json keeps the bucket out of invocations and reports it as unattributed" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try render(testing.allocator, reportWithUnattributed(&with_unattributed), .{ .selector = .list, .json = true }, test_now_ms, &out.writer);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out.written(), .{});
+    defer parsed.deinit();
+    const object = parsed.value.object;
+    try testing.expectEqual(@as(i64, 3), object.get("retained").?.integer);
+    const rows = object.get("invocations").?.array.items;
+    try testing.expectEqual(@as(usize, 2), rows.len);
+    try testing.expectEqualStrings("older-build", rows[0].object.get("invocation_id").?.string);
+    try testing.expectEqualStrings("the-build", rows[1].object.get("invocation_id").?.string);
+    const bucket = object.get("unattributed").?.object;
+    try testing.expectEqualStrings("", bucket.get("invocation_id").?.string);
+    try testing.expectEqual(@as(i64, 315 * 1024), bucket.get("bytes").?.object.get("uploaded_by_bazel").?.integer);
+
+    const plain = try renderForTest(.{ .selector = .list, .json = true });
+    defer testing.allocator.free(plain);
+    const parsed_plain = try std.json.parseFromSlice(std.json.Value, testing.allocator, plain, .{});
+    defer parsed_plain.deinit();
+    try testing.expect(parsed_plain.value.object.get("unattributed").? == .null);
 }
 
 test "--list prints one row per invocation, oldest first" {

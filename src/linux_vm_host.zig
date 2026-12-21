@@ -60,5 +60,5 @@ pub fn serve(
     defer machine.deinit();
 
     std.log.info("actiond QEMU VM started; proxying gRPC to linux-actiond-guest", .{});
-    return vm_host.serveGrpcBridge(io, allocator, options, &machine);
+    return vm_host.serveGrpcBridge(io, allocator, options, &prepared, &machine);
 }

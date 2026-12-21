@@ -90,7 +90,8 @@ pub fn serve(
     );
     defer machine.deinit();
 
-    return grpc_hvsock_bridge.serve(io, options.listen, &machine);
+    // `parseServeVmArgs` refuses `--listen-unix` here, so TCP is always set.
+    return grpc_hvsock_bridge.serve(io, options.listen orelse return error.NoListener, &machine);
 }
 
 fn buildConfiguration(

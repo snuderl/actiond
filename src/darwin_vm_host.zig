@@ -45,5 +45,5 @@ pub fn serve(
     try stderr.print("actiond VM started; proxying gRPC to linux-actiond-guest\n", .{});
     try stderr.flush();
 
-    return vm_host.serveGrpcBridge(io, allocator, options, &vm);
+    return vm_host.serveGrpcBridge(io, allocator, options, &prepared, &vm);
 }

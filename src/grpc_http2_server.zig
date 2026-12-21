@@ -12,6 +12,7 @@ const grpc_record = @import("grpc_record.zig");
 const protobuf = @import("protobuf_wire.zig");
 const reapi = @import("reapi.zig");
 const reapi_dispatch = @import("reapi_dispatch.zig");
+const request_metadata = @import("request_metadata.zig");
 const listenExclusive = @import("grpc_vsock_bridge.zig").listenExclusive;
 
 pub const ClientStream = struct {
@@ -50,11 +51,17 @@ pub const Dispatcher = struct {
     ctx: *anyopaque,
     handle_unary: *const fn (*anyopaque, std.Io, std.mem.Allocator, Call) anyerror![]u8,
     handle_server_streaming_response: *const fn (*anyopaque, std.Io, std.mem.Allocator, Call) anyerror!void,
+    /// `call.ctx` is valid only during this call: it lives in the
+    /// connection's stream list, which moves as streams open and close. A
+    /// `ClientStream` copies what it needs from it.
     start_client_streaming: *const fn (*anyopaque, std.Io, std.mem.Allocator, Call) anyerror!ClientStream,
+    /// Told which invocations each connection carried, and when it closes.
+    invocations: ?*invocation_stats.Registry = null,
 
     pub fn fromReapiServer(server: *reapi_dispatch.Server) Dispatcher {
         return .{
             .ctx = server,
+            .invocations = server.invocations,
             .handle_unary = reapiUnary,
             .handle_server_streaming_response = reapiServerStreamingResponse,
             .start_client_streaming = reapiStartClientStreaming,
@@ -94,8 +101,8 @@ pub const Dispatcher = struct {
                     server.cas_presence_index,
                 ),
                 .invocations = server.invocations,
-                .ctx = call.ctx,
             };
+            if (server.invocations != null) stream.setInvocation(allocator, call.ctx);
             return .{
                 .ctx = stream,
                 .append_fn = ByteStreamWriteClientStream.append,
@@ -110,11 +117,21 @@ pub const Dispatcher = struct {
 
 const ByteStreamWriteClientStream = struct {
     stream: bytestream_service.WriteGrpcStream,
-    /// Counts the upload for the invocation in `ctx` (owned by the HTTP/2
-    /// stream, which outlives this).
+    /// Counts the upload for the invocation in the request's metadata.
     invocations: ?*invocation_stats.Registry = null,
-    ctx: *const RequestContext,
+    /// A copy, taken when the write starts: the request context lives in the
+    /// connection's stream list, which moves before `finish` runs.
+    invocation_buffer: [invocation_stats.max_id_len]u8 = undefined,
+    invocation_len: usize = 0,
     received: u64 = 0,
+
+    fn setInvocation(self: *ByteStreamWriteClientStream, allocator: std.mem.Allocator, ctx: *const RequestContext) void {
+        var metadata = request_metadata.fromContext(allocator, ctx);
+        defer metadata.deinit(allocator);
+        const id = metadata.metadata.tool_invocation_id;
+        self.invocation_len = @min(id.len, self.invocation_buffer.len);
+        @memcpy(self.invocation_buffer[0..self.invocation_len], id[0..self.invocation_len]);
+    }
 
     fn append(
         ctx: *anyopaque,
@@ -134,7 +151,7 @@ const ByteStreamWriteClientStream = struct {
     ) ![]u8 {
         const self: *ByteStreamWriteClientStream = @ptrCast(@alignCast(ctx));
         const response = try self.stream.finish(io, allocator);
-        if (self.invocations) |registry| registry.addFor(io, self.ctx, .bytes_uploaded, self.received);
+        if (self.invocations) |registry| registry.add(io, self.invocation_buffer[0..self.invocation_len], .bytes_uploaded, self.received);
         return try encodeGrpcRequest(allocator, response);
     }
 
@@ -142,6 +159,43 @@ const ByteStreamWriteClientStream = struct {
         const self: *ByteStreamWriteClientStream = @ptrCast(@alignCast(ctx));
         self.stream.deinit(io, allocator);
         allocator.destroy(self);
+    }
+};
+
+/// The invocations one client connection carried calls for, so the registry
+/// learns when the last connection of an invocation closes (Bazel closes
+/// its remote connections when a command ends). Up to `max` per connection;
+/// further ones are not tracked and fall back to the idle rule.
+const ConnectionInvocations = struct {
+    const max = 16;
+
+    registry: ?*invocation_stats.Registry,
+    ids: [max][invocation_stats.max_id_len]u8 = undefined,
+    lens: [max]usize = undefined,
+    count: usize = 0,
+
+    fn note(self: *ConnectionInvocations, io: std.Io, allocator: std.mem.Allocator, ctx: *const RequestContext) void {
+        const registry = self.registry orelse return;
+        if (ctx.request_metadata_bin == null) return;
+        var decoded = request_metadata.fromContext(allocator, ctx);
+        defer decoded.deinit(allocator);
+        const full = decoded.metadata.tool_invocation_id;
+        const id = full[0..@min(full.len, invocation_stats.max_id_len)];
+        if (id.len == 0) return;
+        for (self.ids[0..self.count], self.lens[0..self.count]) |*known, len| {
+            if (std.mem.eql(u8, known[0..len], id)) return;
+        }
+        if (self.count == max) return;
+        @memcpy(self.ids[self.count][0..id.len], id);
+        self.lens[self.count] = id.len;
+        self.count += 1;
+        registry.connectionOpened(io, id);
+    }
+
+    fn closeAll(self: *ConnectionInvocations, io: std.Io) void {
+        const registry = self.registry orelse return;
+        for (self.ids[0..self.count], self.lens[0..self.count]) |*id, len| registry.connectionClosed(io, id[0..len]);
+        self.count = 0;
     }
 };
 
@@ -1115,6 +1169,9 @@ fn handleConnectionStreamsTracked(
     addStat(&grpc_connections_started, 1);
     errdefer addStat(&grpc_connections_failed, 1);
     defer addStat(&grpc_connections_completed, 1);
+    // Declared before the response tasks, so it runs after they are done.
+    var connection_invocations = ConnectionInvocations{ .registry = dispatcher.invocations };
+    defer connection_invocations.closeAll(io);
 
     var preface: [http2_frame.client_connection_preface.len]u8 = undefined;
     try reader.readSliceAll(&preface);
@@ -1185,6 +1242,7 @@ fn handleConnectionStreamsTracked(
 
                 if (http2_frame.hasFlag(incoming.header.flags, http2_frame.flag_end_headers)) {
                     try finishHeaders(allocator, &hpack_decoder, state);
+                    connection_invocations.note(io, allocator, &state.ctx);
                     continuation_stream = null;
                 } else {
                     continuation_stream = incoming.header.stream_id;
@@ -1206,6 +1264,7 @@ fn handleConnectionStreamsTracked(
                 try state.appendHeaderBlock(allocator, incoming.payload);
                 if (http2_frame.hasFlag(incoming.header.flags, http2_frame.flag_end_headers)) {
                     try finishHeaders(allocator, &hpack_decoder, state);
+                    connection_invocations.note(io, allocator, &state.ctx);
                     continuation_stream = null;
                 }
             },
@@ -2484,6 +2543,155 @@ test "ReAPI dispatcher streams ByteStream writes into CAS" {
     defer std.testing.allocator.free(response);
 
     try std.testing.expect(try store.has(std.testing.io, digest));
+}
+
+/// One ByteStream.Write request (a single message that finishes the write)
+/// for the blob `data`, as a gRPC record. Caller frees.
+fn testWriteRecord(allocator: std.mem.Allocator, data: []const u8) ![]u8 {
+    const digest = cas.Digest.fromBytes(data);
+    var hash: [64]u8 = undefined;
+    const resource_name = try std.fmt.allocPrint(allocator, "uploads/u/blobs/{s}/{d}", .{ digest.formatHex(&hash), digest.size_bytes });
+    defer allocator.free(resource_name);
+    return encodeGrpcRequest(allocator, bytestream.WriteRequest{ .resource_name = resource_name, .data = data, .finish_write = true });
+}
+
+fn appendWriteHeaders(allocator: std.mem.Allocator, input: *std.ArrayListUnmanaged(u8), stream_id: u31, invocation: []const u8) !void {
+    var metadata = protobuf.Writer.init(allocator);
+    defer metadata.deinit();
+    try metadata.writeStringField(3, invocation);
+    var encoded: [256]u8 = undefined;
+    const header_block = try http2_hpack.encodeHeaderBlockAlloc(allocator, &.{
+        .{ .name = ":method", .value = "POST" },
+        .{ .name = ":scheme", .value = "http" },
+        .{ .name = ":path", .value = reapi_dispatch.bytestream_write },
+        .{ .name = ":authority", .value = "localhost" },
+        .{ .name = "content-type", .value = "application/grpc" },
+        .{ .name = grpc_call.request_metadata_header, .value = std.base64.standard.Encoder.encode(&encoded, metadata.writtenBytes()) },
+    });
+    defer allocator.free(header_block);
+    try appendFrame(allocator, input, .{ .length = header_block.len, .type = .headers, .flags = http2_frame.flag_end_headers, .stream_id = stream_id }, header_block);
+}
+
+test "interleaved ByteStream writes on one connection count their bytes for their own invocation" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var registry = invocation_stats.Registry.init(allocator, .{});
+    defer registry.deinit();
+    var server = reapi_dispatch.Server.init(cas.Store.init(tmp.dir));
+    server.invocations = &registry;
+
+    const first = try testWriteRecord(allocator, "first blob, written by build-a");
+    defer allocator.free(first);
+    const second = try testWriteRecord(allocator, "second, by build-b");
+    defer allocator.free(second);
+
+    // Both writes are open at once and the first ends first, so the second
+    // moves into the first's place in the connection's stream list before
+    // the first one's response runs.
+    var input: std.ArrayListUnmanaged(u8) = .empty;
+    defer input.deinit(allocator);
+    try input.appendSlice(allocator, http2_frame.client_connection_preface);
+    try appendFrame(allocator, &input, .{ .length = 0, .type = .settings, .flags = 0, .stream_id = 0 }, "");
+    try appendWriteHeaders(allocator, &input, 1, "build-a");
+    try appendFrame(allocator, &input, .{ .length = 5, .type = .data, .flags = 0, .stream_id = 1 }, first[0..5]);
+    try appendWriteHeaders(allocator, &input, 3, "build-b");
+    try appendFrame(allocator, &input, .{ .length = 5, .type = .data, .flags = 0, .stream_id = 3 }, second[0..5]);
+    try appendFrame(allocator, &input, .{ .length = first.len - 5, .type = .data, .flags = http2_frame.flag_end_stream, .stream_id = 1 }, first[5..]);
+    try appendFrame(allocator, &input, .{ .length = second.len - 5, .type = .data, .flags = http2_frame.flag_end_stream, .stream_id = 3 }, second[5..]);
+
+    var reader = std.Io.Reader.fixed(input.items);
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    try handleConnectionStreams(std.testing.io, allocator, Dispatcher.fromReapiServer(&server), &reader, &output.writer);
+
+    const a = registry.counters(std.testing.io, "build-a") orelse return error.TestExpectedInvocation;
+    const b = registry.counters(std.testing.io, "build-b") orelse return error.TestExpectedInvocation;
+    try std.testing.expectEqual(@as(u64, first.len), a.requests.bytes_uploaded);
+    try std.testing.expectEqual(@as(u64, second.len), b.requests.bytes_uploaded);
+    try std.testing.expectEqual(@as(?invocation_stats.Counters, null), registry.counters(std.testing.io, ""));
+}
+
+test "ConnectionInvocations counts each invocation once per connection and closes them all" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var registry = invocation_stats.Registry.init(allocator, .{});
+    defer registry.deinit();
+    var connection = ConnectionInvocations{ .registry = &registry };
+
+    var a = try testInvocationContext(allocator, "build-a");
+    defer a.deinit(allocator);
+    var b = try testInvocationContext(allocator, "build-b");
+    defer b.deinit(allocator);
+    const none = RequestContext{};
+    connection.note(io, allocator, &a);
+    connection.note(io, allocator, &a);
+    connection.note(io, allocator, &b);
+    connection.note(io, allocator, &none);
+    try std.testing.expectEqual(@as(?u32, 1), registry.entries.get("build-a").?.connections);
+    try std.testing.expectEqual(@as(?u32, 1), registry.entries.get("build-b").?.connections);
+    try std.testing.expectEqual(@as(usize, 2), registry.count(io));
+
+    // A second connection of build-a; closing the first leaves it open.
+    var other = ConnectionInvocations{ .registry = &registry };
+    other.note(io, allocator, &a);
+    try std.testing.expectEqual(@as(?u32, 2), registry.entries.get("build-a").?.connections);
+    connection.closeAll(io);
+    try std.testing.expectEqual(@as(?u32, 1), registry.entries.get("build-a").?.connections);
+    try std.testing.expectEqual(@as(?u32, 0), registry.entries.get("build-b").?.connections);
+    other.closeAll(io);
+    try std.testing.expectEqual(@as(?u32, 0), registry.entries.get("build-a").?.connections);
+
+    // Past `max` invocations a connection stops tracking new ones.
+    var full = ConnectionInvocations{ .registry = &registry };
+    for (0..ConnectionInvocations.max + 1) |i| {
+        var buffer: [16]u8 = undefined;
+        var ctx = try testInvocationContext(allocator, try std.fmt.bufPrint(&buffer, "many-{d}", .{i}));
+        defer ctx.deinit(allocator);
+        full.note(io, allocator, &ctx);
+    }
+    try std.testing.expectEqual(@as(?u32, 1), registry.entries.get("many-0").?.connections);
+    try std.testing.expectEqual(@as(?invocation_stats.Counters, null), registry.counters(io, "many-16"));
+    full.closeAll(io);
+    try std.testing.expectEqual(@as(?u32, 0), registry.entries.get("many-15").?.connections);
+}
+
+test "a closed connection tells the registry its invocations' connections are gone" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var registry = invocation_stats.Registry.init(allocator, .{});
+    defer registry.deinit();
+    var server = reapi_dispatch.Server.init(cas.Store.init(tmp.dir));
+    server.invocations = &registry;
+
+    const record = try testWriteRecord(allocator, "one blob");
+    defer allocator.free(record);
+    var input: std.ArrayListUnmanaged(u8) = .empty;
+    defer input.deinit(allocator);
+    try input.appendSlice(allocator, http2_frame.client_connection_preface);
+    try appendFrame(allocator, &input, .{ .length = 0, .type = .settings, .flags = 0, .stream_id = 0 }, "");
+    try appendWriteHeaders(allocator, &input, 1, "build-a");
+    try appendFrame(allocator, &input, .{ .length = record.len, .type = .data, .flags = http2_frame.flag_end_stream, .stream_id = 1 }, record);
+
+    var reader = std.Io.Reader.fixed(input.items);
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    try handleConnectionStreams(std.testing.io, allocator, Dispatcher.fromReapiServer(&server), &reader, &output.writer);
+
+    const entry = registry.entries.get("build-a") orelse return error.TestExpectedInvocation;
+    try std.testing.expectEqual(@as(?u32, 0), entry.connections);
+    try std.testing.expectEqual(@as(u32, 0), entry.in_flight);
+}
+
+fn testInvocationContext(allocator: std.mem.Allocator, invocation: []const u8) !RequestContext {
+    var writer = protobuf.Writer.init(allocator);
+    defer writer.deinit();
+    try writer.writeStringField(3, invocation);
+    var encoded: [256]u8 = undefined;
+    var ctx = RequestContext{};
+    try ctx.capture(allocator, grpc_call.request_metadata_header, std.base64.standard.Encoder.encode(&encoded, writer.writtenBytes()));
+    return ctx;
 }
 
 test "HTTP/2 ByteStream read streams file payload after gRPC framing" {
